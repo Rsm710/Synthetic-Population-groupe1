@@ -124,6 +124,11 @@ public final class GreedyMain {
         }
         System.out.printf("taille = N = %d : %d/%d runs%n", in.N, sizeOk, runs);
         System.out.println("meilleure : " + bestRep);
+        // Une population qui viole une contrainte n'est jamais écrite : le fichier existant reste inchangé.
+        if (bestRep.error != 0) {
+            System.err.println("Aucun run exact : " + out + " n'est pas écrit.");
+            System.exit(1);
+        }
         Main.write(in, best, Paths.get(out));
     }
 }
