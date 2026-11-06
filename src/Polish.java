@@ -13,7 +13,7 @@ import java.util.*;
  *
  * Degré 6 : g1 parmi les paires qui touchent une persona en doublon (un mouvement qui fait monter H retire un individu
  * d'un paquet), g2 parmi les paires qui touchent une table du support de g1, g3 = -(h1 + h2) ; au plus budget couples
- * (g1, g2) par passe, g1 dans un ordre aléatoire.
+ * (g1, g2) par passe, g1 dans un ordre aléatoire ; arrêt après deux passes vides de suite. Budget 0 : degré 4 seul.
  *
  * Usage : java -cp out Polish <contraintes.csv> <fmax> <budget degré 6 par passe (millions)> <entrée.csv> <sortie.csv>
  */
@@ -46,13 +46,14 @@ public final class Polish {
         long t0 = System.nanoTime();
         report(pop, "départ", t0);
         Random ro = new Random(7);
-        for (int deg : new int[] { 4, 6 }) {
-            for (int pass = 1; ; pass++) {
+        for (int deg : budget > 0 ? new int[] { 4, 6 } : new int[] { 4 }) {
+            // degré 4 : énumération complète, une passe vide suffit ; degré 6 échantillonné : deux passes vides de suite
+            for (int pass = 1, empty = 0; empty < (deg == 4 ? 1 : 2); pass++) {
                 Pairs ps = new Pairs(pop, fmax);
                 List<Move> moves = deg == 4 ? ps.moves4() : ps.moves6(budget, ro);
                 int applied = apply(pop, moves);
                 report(pop, String.format(Locale.ROOT, "degré %d, passe %d : %d améliorants trouvés, %d appliqués", deg, pass, moves.size(), applied), t0);
-                if (applied == 0) break;
+                empty = applied == 0 ? empty + 1 : 0;
             }
         }
         Main.write(in, pop, Paths.get(args[4]));
