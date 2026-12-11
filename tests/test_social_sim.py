@@ -7,10 +7,12 @@ Lancer :  uv run python -m unittest discover -s tests -v
 """
 from __future__ import annotations
 
+import copy
 import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -79,6 +81,134 @@ class SimulationTest(unittest.TestCase):
         out_dir = params.pop("out_dir", self.base)
         agents = params.pop("agents", self.agents)
         return social_sim.Simulation(agents, self.topics, out_dir, **params)
+
+    def test_cancelled_talk_has_no_side_effect(self):
+        sim = self.make()
+        a, b = self.agents[0], self.agents[1]
+        cancel = threading.Event()
+        before = (sim.affinity_between(a["id"], b["id"]),
+                  copy.deepcopy(sim.opinions), copy.deepcopy(sim.memory),
+                  copy.deepcopy(sim.stats))
+        event = sim.run_conversation(
+            initiator=a, partner=b, turns=6, mode="manual",
+            live={"on_turn": lambda turn: cancel.set(), "cancel": cancel})
+        self.assertTrue(event["cancelled"])
+        self.assertFalse(event["completed"])
+        self.assertEqual(event["end_reason"], "interrompue")
+        self.assertEqual(len(event["transcript"]), 1)
+        self.assertEqual(event["affinity_delta"], 0.0)
+        self.assertEqual(event["affinity_after"], event["affinity_before"])
+        after = (sim.affinity_between(a["id"], b["id"]), sim.opinions,
+                 sim.memory, sim.stats)
+        self.assertEqual(before[0], after[0])
+        self.assertEqual(before[1], after[1])
+        self.assertEqual(before[2], after[2])
+        self.assertEqual(before[3], after[3])
+
+    def test_talk_not_cancelled_still_applies_effects(self):
+        sim = self.make()
+        a, b = self.agents[0], self.agents[1]
+        event = sim.run_conversation(
+            initiator=a, partner=b, turns=4, mode="manual",
+            live={"cancel": threading.Event()})
+        self.assertNotIn("cancelled", event)
+        self.assertEqual(len(event["transcript"]), 4)
+        self.assertEqual(sim.stats["conversations"], 1)
+
+    def test_refusal_lowers_only_the_rejected_esteem(self):
+        sim = self.make(refusal_rate=1.0)
+        a, b = self.agents[0], self.agents[1]
+        sim.set_affinity(a["id"], b["id"], 0.6)
+        event = sim.run_conversation(initiator=a, partner=b, turns=4, mode="manual")
+        self.assertEqual(event["type"], "refusal")
+        self.assertEqual(event["esteem_lowered_for"], a["id"])
+        self.assertAlmostEqual(sim.esteem(a["id"], b["id"]), 0.58, places=6)
+        self.assertAlmostEqual(sim.esteem(b["id"], a["id"]), 0.6, places=6)
+        self.assertAlmostEqual(sim.affinity_between(a["id"], b["id"]), 0.6, places=6)
+        self.assertAlmostEqual(event["affinity_after"], 0.58, places=4)
+
+    def test_rebuff_is_saved_and_restored(self):
+        sim = self.make(refusal_rate=1.0)
+        a, b = self.agents[0], self.agents[1]
+        sim.run_conversation(initiator=a, partner=b, turns=4, mode="manual")
+        sim.write_state()
+        data = json.loads((self.base / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(data["rebuff"]), [f"{a['id']}:{b['id']}"])
+        other = self.make(out_dir=self.base / "restored")
+        other._apply_state(data)
+        self.assertAlmostEqual(other.esteem(a["id"], b["id"]),
+                               sim.esteem(a["id"], b["id"]), places=4)
+        self.assertAlmostEqual(other.esteem(b["id"], a["id"]), 0.5, places=4)
+
+    def test_disagreement_walkout_ends_talk_and_is_negative(self):
+        sim = self.make()
+        a, b = self.agents[0], self.agents[1]
+        tag = social_sim.END_DISAGREEMENT_TAG
+        replies = ["Je pense que c'est une bonne idée.", "Moi, pas vraiment.",
+                   "Si, regarde les chiffres.",
+                   f"Non, je ne suis pas d'accord et j'arrête là. {tag}",
+                   "ne doit jamais être dit"]
+        with mock.patch.object(sim, "_mock_reply", side_effect=replies):
+            event = sim.run_conversation(initiator=a, partner=b, turns=6, mode="manual")
+        self.assertEqual(event["end_reason"], "désaccord")
+        self.assertEqual(event["ended_by"], b["id"])
+        self.assertEqual(len(event["transcript"]), 4)
+        self.assertNotIn("FIN", event["transcript"][3]["text"])
+        self.assertTrue(event["completed"])
+        self.assertLess(event["affinity_delta"], 0)
+        self.assertLess(sim.affinity_between(a["id"], b["id"]), 0.5)
+
+    def test_walkout_tag_ignored_on_first_reply(self):
+        sim = self.make()
+        a, b = self.agents[0], self.agents[1]
+        tag = social_sim.END_DISAGREEMENT_TAG
+        replies = [f"Je ne suis pas d'accord. {tag}", "Moi si.", "Bon.", "Encore."]
+        with mock.patch.object(sim, "_mock_reply", side_effect=replies):
+            event = sim.run_conversation(initiator=a, partner=b, turns=4, mode="manual")
+        self.assertNotEqual(event["end_reason"], "désaccord")
+        self.assertEqual(len(event["transcript"]), 4)
+        self.assertNotIn("FIN", event["transcript"][0]["text"])
+
+    def test_silent_replies_stop_talk_and_are_negative(self):
+        sim = self.make()
+        a, b = self.agents[0], self.agents[1]
+        replies = ["Être propriétaire m'a donné la liberté de faire ce que je veux.",
+                   "\ufffd", "(silence)", "(silence)", "jamais lu"]
+        with mock.patch.object(sim, "_mock_reply", side_effect=replies):
+            event = sim.run_conversation(initiator=a, partner=b, turns=30, mode="manual")
+        self.assertEqual(event["end_reason"], "silence")
+        self.assertEqual(len(event["transcript"]), 3)       # 1 vraie + 2 silences, pas 30
+        self.assertFalse(event["completed"])
+        self.assertLess(event["affinity_delta"], 0)
+        self.assertLess(sim.affinity_between(a["id"], b["id"]), 0.5)
+
+    def test_full_length_talk_with_many_silences_is_negative(self):
+        sim = self.make()
+        texts = [f"Je pense que le point {i} compte vraiment pour moi."
+                 if i % 3 == 0 else "�" for i in range(6)]
+        transcript = [{"speaker": 1, "text": t} for t in texts]
+        delta = sim._affinity_delta({"sensitive": False}, transcript, 6, [])
+        self.assertLess(delta, 0)
+        self.assertGreater(social_sim.degenerate_ratio(transcript), 0.25)
+
+    def test_is_degenerate(self):
+        for bad in ("", "�", "(silence)", "  ... ", "ok"):
+            self.assertTrue(social_sim.is_degenerate(bad), bad)
+        self.assertFalse(social_sim.is_degenerate("Je ne suis pas d'accord."))
+
+    def test_split_disagreement_variants(self):
+        self.assertTrue(social_sim.split_disagreement("Non. [fin : désaccord]")[1])
+        text, found = social_sim.split_disagreement("Non. [FIN: DESACCORD]")
+        self.assertTrue(found)
+        self.assertEqual(text, "Non.")
+        self.assertFalse(social_sim.split_disagreement("Je ne suis pas d'accord.")[1])
+
+    def test_prompt_mentions_convince_and_walkout_tag(self):
+        sim = self.make()
+        agent = sim._session_agent(self.agents[0], {"id": "t", "text": "le vélo"},
+                                   [self.agents[0], self.agents[1]])
+        self.assertIn("convaincre", agent["persona"])
+        self.assertIn(social_sim.END_DISAGREEMENT_TAG, agent["persona"])
 
     def test_positions_are_seeded_and_bounded(self):
         a = self.make()

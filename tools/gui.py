@@ -73,7 +73,7 @@ def runs_dir_for(agents_path: Path) -> Path:
     return agents_path.parent.parent / "social" / name
 
 
-TALK_MAX_TURNS = 20   # conversation manuelle : 20 répliques au plus
+TALK_MAX_TURNS = 40   # conversation manuelle : 40 répliques au plus
 
 # Paramètres sociaux figés pour la GUI : plus besoin de les exposer.
 SPARK_RATE = 0.5
@@ -93,6 +93,7 @@ class State:
                              if (self.root / v).resolve() == self.agents_path), "custom")
         self.jobs: dict[str, dict] = {}
         self.jobs_lock = threading.Lock()
+        self.talk_cancels: dict[str, threading.Event] = {}
         self.by_id = {a["id"]: a for a in self.agents}
         self.affinity, self.affinity_source, self.affinity_stats, self.groups = \
             self._load_affinity(agents_path, social_state)
@@ -190,6 +191,20 @@ class State:
                 fallback = (path, data)
         return fallback
 
+    @staticmethod
+    def _normalise_rebuff(raw) -> dict[str, float]:
+        """Estime dirigée « rejeté:refuseur » -> décalage négatif."""
+        out: dict[str, float] = {}
+        for key, value in (raw or {}).items():
+            try:
+                aid, bid = (int(p) for p in str(key).split(":", 1))
+                offset = float(value)
+            except (TypeError, ValueError):
+                continue
+            if aid != bid and offset < 0:
+                out[f"{aid}:{bid}"] = round(max(-1.0, offset), 4)
+        return out
+
     def _normalise_affinity(self, raw) -> dict[str, float]:
         affinity: dict[str, float] = {}
         for key, value in (raw or {}).items():
@@ -250,6 +265,7 @@ class State:
         affinity = self._normalise_affinity(data.get("affinity"))
         groups = self._normalise_groups(data.get("groups"))
         self.opinions = self._normalise_opinions(data.get("opinions"))
+        self.rebuff = self._normalise_rebuff(data.get("rebuff"))
         self.social_tick = int(data.get("tick") or 0)
         self.conversation_no = int(data.get("conversation_no") or 0)
         source = str(path) if path else None
@@ -277,6 +293,7 @@ class State:
             "suggestions": MODEL_SUGGESTIONS,
             "labels": self.labels,
             "affinity": self.affinity,
+            "rebuff": self.rebuff,
             "affinity_source": self.affinity_source,
             "affinity_stats": self.affinity_stats,
             "affinity_default": 0.5,
@@ -379,6 +396,7 @@ class State:
                 self.affinity = self._normalise_affinity(data.get("affinity"))
                 self.groups = self._normalise_groups(data.get("groups"))
                 self.opinions = self._normalise_opinions(data.get("opinions"))
+                self.rebuff = self._normalise_rebuff(data.get("rebuff"))
                 self.affinity_stats = data.get("stats") or self.affinity_stats
                 self.social_tick = int(data.get("tick") or 0)
                 self.conversation_no = int(data.get("conversation_no") or 0)
@@ -407,6 +425,7 @@ class State:
                 "conversation_no": self.conversation_no,
                 "stats": self.affinity_stats,
                 "affinity": self.affinity,
+                "rebuff": self.rebuff,
                 "groups": self.groups,
                 "opinions": {str(aid): values
                              for aid, values in sorted(self.opinions.items())},
@@ -499,6 +518,7 @@ class State:
             self.social_tick = 0
             self.conversation_no = 0
             self.affinity = {}
+            self.rebuff = {}
             self.groups = {}
             self.opinions = {}
             self.affinity_source = None
@@ -561,6 +581,7 @@ class State:
             if proc is not None and proc.poll() is None:
                 raise ValueError("arrête la simulation avant de réinitialiser")
             self.affinity = {}
+            self.rebuff = {}
             self.groups = {}
             self.opinions = {}
             self.affinity_stats = {}
@@ -574,6 +595,7 @@ class State:
             self.sim_error = None
             return {
                 "affinity": {},
+                "rebuff": {},
                 "groups": {},
                 "opinions": {},
                 "affinity_stats": {},
@@ -622,6 +644,7 @@ class State:
             self.affinity = self._normalise_affinity(data.get("affinity"))
             self.groups = self._normalise_groups(data.get("groups"))
             self.opinions = self._normalise_opinions(data.get("opinions"))
+            self.rebuff = self._normalise_rebuff(data.get("rebuff"))
             self.affinity_stats = data.get("stats") or {}
             self.affinity_source = str(state_path)
             self.social_tick = int(data.get("tick") or 0)
@@ -813,8 +836,10 @@ class State:
         def on_turn(turn):
             job["transcript"].append(dict(turn))
             job["partial"] = {"speaker": None, "name": None, "text": ""}
+        cancel = threading.Event()
         with self.jobs_lock:
             self.jobs[job_id] = job
+            self.talk_cancels[job_id] = cancel
 
         def worker():
             try:
@@ -822,19 +847,34 @@ class State:
                     [self.by_id[aid], self.by_id[bid]], topics, out_dir,
                     seed=int.from_bytes(os.urandom(4), "big"), provider=provider,
                     model=model, tick_seconds=0, max_ticks=1,
-                    min_turns=2, max_turns=TALK_MAX_TURNS, stream=False,
+                    min_turns=2, max_turns=TALK_MAX_TURNS, stream=False, max_tokens=400,
                     refusal_rate=refusal, verbose=False)
+                if provider == "ollama":          # 2 instances : 1 modèle chargé par agent
+                    host_b = second_ollama_host()
+                    if host_b:
+                        sim.hosts = {bid: host_b}
+                sim.deep = True                   # réponses longues, discussion approfondie
                 sim.tick = max(1, self.social_tick)
                 if key in self.affinity:          # affinité actuelle de la paire
                     sim.set_affinity(aid, bid, self.affinity[key])
+                for x, y in ((aid, bid), (bid, aid)):   # rejets déjà subis
+                    if f"{x}:{y}" in self.rebuff:
+                        sim.rebuff[(x, y)] = self.rebuff[f"{x}:{y}"]
                 job["refusal_probability"] = round(sim.refusal_probability(aid, bid), 3)
                 event = sim.run_conversation(
                     initiator=self.by_id[aid], partner=self.by_id[bid], topic=topic,
                     turns=turns, mode="manual",
                     live={"on_start": on_start, "on_token": on_token,
-                          "on_turn": on_turn, "stop_on_consensus": True})
+                          "on_turn": on_turn, "stop_on_consensus": False,
+                          "cancel": cancel})
                 after = event.get("affinity_after")
-                if after is not None:
+                if event.get("type") == "refusal":
+                    # estime dirigée : l'affinité de la paire ne bouge pas
+                    for x, y in ((aid, bid), (bid, aid)):
+                        off = sim.rebuff.get((x, y))
+                        if off:
+                            self.rebuff[f"{x}:{y}"] = round(off, 4)
+                elif after is not None and not event.get("cancelled"):
                     self.affinity[key] = round(float(after), 4)
                 job["event"] = event
                 job["summary"] = self.summarize_event(event)
@@ -842,15 +882,65 @@ class State:
                 job["error"] = f"{type(e).__name__}: {e}"
             finally:
                 job["running"] = False
+                self.talk_cancels.pop(job_id, None)
 
         threading.Thread(target=worker, daemon=True).start()
         return job_id
+
+    def stop_talk(self, job_id: str) -> bool:
+        """Interrompt une discussion en cours, sans aucun effet sur les agents."""
+        cancel = self.talk_cancels.get(job_id)
+        if cancel is None:
+            return False
+        cancel.set()
+        return True
 
     def job_status(self, job_id: str) -> dict:
         job = self.jobs.get(job_id)
         if not job:
             raise KeyError(job_id)
         return job
+
+
+SECOND_OLLAMA_PORT = 11435
+_second_ollama: subprocess.Popen | None = None
+_second_ollama_lock = threading.Lock()
+
+
+def second_ollama_host() -> str | None:
+    """URL d'une 2e instance Ollama (processus séparé, donc 2e copie du modèle
+    en mémoire). Démarrée à la demande, arrêtée à la fermeture de la GUI."""
+    global _second_ollama
+    url = f"http://127.0.0.1:{SECOND_OLLAMA_PORT}"
+
+    def up() -> bool:
+        try:
+            with urllib.request.urlopen(url + "/api/tags", timeout=1) as r:
+                return r.status == 200
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return False
+    with _second_ollama_lock:
+        if up():
+            return url
+        if not shutil.which("ollama"):
+            return None
+        env = dict(os.environ, OLLAMA_HOST=f"127.0.0.1:{SECOND_OLLAMA_PORT}",
+                   OLLAMA_KEEP_ALIVE="30m")
+        _second_ollama = subprocess.Popen(
+            ["ollama", "serve"], env=env, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        for _ in range(40):
+            if up():
+                return url
+            time.sleep(0.25)
+    return None
+
+
+def stop_second_ollama() -> None:
+    global _second_ollama
+    if _second_ollama and _second_ollama.poll() is None:
+        _second_ollama.terminate()
+    _second_ollama = None
 
 
 def ollama_models() -> list[dict]:
@@ -995,6 +1085,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(payload)
         if self.path == "/api/survey":
             return self._start_survey()
+        if self.path == "/api/talk/stop":
+            body = self._read_body()
+            return self._json({"stopped": self.server.state.stop_talk(str(body.get("id") or ""))})
         if self.path == "/api/talk":
             try:
                 body = self._read_body()
@@ -1185,6 +1278,9 @@ INDEX = r"""<!doctype html>
   .tnote.end{color:#0f766e;font-weight:600}
   .tnote{align-self:center;font-size:11px;color:var(--muted);text-align:center;max-width:90%}
   .tnote.refusal{color:#9a3412;background:#fde8e1;border:1px solid #f0b9a6;border-radius:10px;padding:8px 12px;font-size:12px}
+  .tnote.refusal.big{font-size:13px;padding:12px 14px;border-width:2px;display:flex;flex-direction:column;gap:5px}
+  .tnote.refusal.big .rtitle{font-weight:700;font-size:14px}
+  .tnote.refusal.big .rdelta{font-weight:600}
   .ctoggle{flex:none;text-align:left;border:0;border-bottom:1px solid var(--line);background:#fffaf2;padding:6px 14px;font-size:11px;color:var(--muted);cursor:pointer}
   .ctoggle::before{content:'\25B8  '}
   .ctoggle.open::before{content:'\25BE  '}
@@ -1399,7 +1495,10 @@ INDEX = r"""<!doctype html>
       <input type="text" id="talkTopic" placeholder="sujet (facultatif)">
       <label class="meta" title="probabilité de base que le partenaire refuse (augmente si l'affinité est basse)">refus
         <input type="number" id="talkRefusal" value="10" min="0" max="100" step="5">%</label>
+      <label class="meta" title="nombre de répliques (2 à 40)">répliques
+        <input type="number" id="talkTurns" value="30" min="2" max="40" step="2" style="width:52px"></label>
       <button class="btn" id="talkGo" type="button">Lancer</button>
+      <button class="btn ghost" id="talkStop" type="button" style="display:none" title="interrompt la discussion sans aucun effet sur l'estime, les opinions ni la mémoire des agents">Stop</button>
     </div>
     <button class="ctoggle" id="ctoggle" type="button" onclick="document.getElementById('ctile').classList.toggle('open');this.classList.toggle('open')">Profil, affinités, opinions</button>
     <div class="attrs" id="cattrs" style="display:none" title="faire défiler horizontalement"></div>
@@ -1439,7 +1538,10 @@ function affinityKey(a, b){ return a <= b ? `${a}:${b}` : `${b}:${a}`; }
 function affinityBetween(a, b){
   const tab = (S.meta && S.meta.affinity) || {};
   const v = tab[affinityKey(a, b)];
-  return v == null ? ((S.meta && S.meta.affinity_default) ?? 0.5) : v;
+  const base = v == null ? ((S.meta && S.meta.affinity_default) ?? 0.5) : v;
+  // estime dirigée : a (qui regarde) a pu être éconduit par b
+  const off = ((S.meta && S.meta.rebuff) || {})[`${a}:${b}`] || 0;
+  return Math.max(0, Math.min(1, base + off));
 }
 function affinityLabel(v){
   if (v < 0.25) return "très faible";
@@ -2585,6 +2687,7 @@ function applySimState(p){
   if (!p || !p.run_id || !S.meta) return;
   if (p.groups) S.meta.groups = p.groups;
   if (p.affinity) S.meta.affinity = p.affinity;
+  if (p.rebuff) S.meta.rebuff = p.rebuff;
   if (p.opinions) S.meta.opinions = p.opinions;
   S.meta.social_tick = p.tick;
   S.meta.conversation_no = p.conversation_no;
@@ -2676,6 +2779,7 @@ async function simReset(){
     LAST_SIM_TICK = -1;
     if (S.meta){
       S.meta.affinity = p.affinity || {};
+      S.meta.rebuff = p.rebuff || {};
       S.meta.groups = p.groups || {};
       S.meta.opinions = p.opinions || {};
       S.meta.affinity_stats = p.affinity_stats || {};
@@ -2753,7 +2857,7 @@ async function simDelete(){
       renderSim({running: false, run_id: null, tick: 0, stats: {},
                  memory_pairs: 0, events: [], error: null});
       if (S.meta){
-        S.meta.affinity = {}; S.meta.groups = {}; S.meta.opinions = {};
+        S.meta.affinity = {}; S.meta.rebuff = {}; S.meta.groups = {}; S.meta.opinions = {};
         S.meta.affinity_stats = {}; S.meta.affinity_source = null;
         S.meta.social_tick = 0; S.meta.conversation_no = 0;
       }
@@ -2801,16 +2905,17 @@ async function startTalk(){
   const a = S.agents.find(x => x.id === S.sel);
   $("#msgs").innerHTML = "";
   talkLine(`${a.name} propose à ${b.name} de discuter… (${provider()}/${model() || "défaut"})`, "tnote");
-  $("#talkGo").disabled = true;
+  $("#talkGo").disabled = true; $("#talkStop").style.display = "";
   try{
     const r = await fetch("/api/talk", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ a: a.id, b: b.id, topic: $("#talkTopic").value,
-        refusal_rate: (+$("#talkRefusal").value || 0) / 100, provider: provider(), model: model() }) });
+        refusal_rate: (+$("#talkRefusal").value || 0) / 100, turns: +$("#talkTurns").value || 30, provider: provider(), model: model() }) });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
     TALK_JOB = d.job; TALK_SEEN = 0; pollTalk();
   }catch(e){
     talkLine("⚠ " + e.message, "tnote refusal"); $("#talkGo").disabled = false;
+    $("#talkStop").style.display = "none";
   }
 }
 
@@ -2818,12 +2923,23 @@ async function pollTalk(){
   try{
     const j = await fetch("/api/talk/status?id=" + TALK_JOB).then(r => r.json());
     if (j.running){ renderTalkLive(j); setTimeout(pollTalk, 300); return; }
-    TALK_JOB = null; $("#talkGo").disabled = false;
+    TALK_JOB = null; $("#talkGo").disabled = false; $("#talkStop").style.display = "none";
     if (j.error){ talkLine("⚠ " + j.error, "tnote refusal"); return; }
     renderTalk(j);
   }catch(e){
-    TALK_JOB = null; $("#talkGo").disabled = false; talkLine("⚠ " + e.message, "tnote refusal");
+    TALK_JOB = null; $("#talkGo").disabled = false; $("#talkStop").style.display = "none";
+    talkLine("⚠ " + e.message, "tnote refusal");
   }
+}
+
+async function stopTalk(){
+  if (!TALK_JOB) return;
+  $("#talkStop").disabled = true;
+  try{
+    await fetch("/api/talk/stop", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: TALK_JOB }) });
+  }catch(e){ /* le statut remontera l'erreur éventuelle */ }
+  finally{ $("#talkStop").disabled = false; }
 }
 
 function talkBubble(box, t, first){
@@ -2851,7 +2967,7 @@ function renderTalkLive(j){
   }
   // une bulle dans l'Atlas à chaque nouvelle réplique
   for (const t of j.transcript.slice(TALK_SEEN)){
-    addBubble(t.speaker, " ".join(t.text.split()), "talk", 0);
+    addBubble(t.speaker, t.text.split(/\s+/).filter(Boolean).join(" "), "talk", 0);
     const m = MOTION.get(t.speaker); if (m) m.hopVz = Math.max(m.hopVz || 0, 0.22);
   }
   TALK_SEEN = j.transcript.length;
@@ -2866,25 +2982,61 @@ function renderTalk(j){
   const prob = j.refusal_probability != null ? ` · risque de refus ${Math.round(j.refusal_probability * 100)} %` : "";
   if (ev.type === "refusal"){
     talkLine(`${names}${prob}`, "tnote");
-    talkLine(`${ev.refuser.name} refuse de discuter avec ${ev.invited_by.name} : ${ev.reason}.`, "tnote refusal");
+    const rd = ev.affinity_delta || 0, rsign = rd > 0 ? "+" : (rd < 0 ? "−" : "");
+    const banner = el("div", "tnote refusal big");
+    banner.append(el("div", "rtitle", `REFUS · ${ev.refuser.name} refuse de discuter avec ${ev.invited_by.name}`));
+    banner.append(el("div", "", `${ev.refuser.name} ${ev.reason || "ne veut pas discuter"}.`));
+    banner.append(el("div", "rdelta",
+      `L'estime de ${ev.invited_by.name} pour ${ev.refuser.name} baisse : ${fmt(ev.affinity_before)} → ${fmt(ev.affinity_after)} ` +
+      `(${rsign}${fmt(Math.abs(rd))}).`));
+    banner.append(el("div", "", `L'estime de ${ev.refuser.name} pour ${ev.invited_by.name} ne change pas.`));
+    box.append(banner);
   } else {
     talkLine(`${names} · sujet : ${(ev.topic || {}).text || "?"}${prob}`, "tnote");
     for (const t of ev.transcript) talkBubble(box, t, j.a);
+    if (ev.cancelled){
+      talkLine(`discussion interrompue · ${ev.transcript.length} réplique(s) · aucun effet sur l'estime, les opinions ni la mémoire des agents`, "tnote");
+      box.scrollTop = box.scrollHeight;
+      return;
+    }
     const da = ev.affinity_delta || 0;
+    if (ev.end_reason === "silence"){
+      const banner = el("div", "tnote refusal big");
+      banner.append(el("div", "rtitle", "CONVERSATION SANS RÉPONSE · arrêtée"));
+      banner.append(el("div", "", `Des répliques vides ou illisibles se sont enchaînées après ${ev.transcript.length} réplique(s).`));
+      banner.append(el("div", "rdelta",
+        `Estime entre ${names.replace(" & ", " et ")} : ${fmt(ev.affinity_before)} → ${fmt(ev.affinity_after)} (−${fmt(Math.abs(da))}).`));
+      box.append(banner);
+    } else if (ev.end_reason === "désaccord"){
+      const who = ((ev.participants || []).find(p => p.id === ev.ended_by) || {}).name || "un des agents";
+      const banner = el("div", "tnote refusal big");
+      banner.append(el("div", "rtitle", `FIN SUR DÉSACCORD · ${who} arrête la discussion`));
+      banner.append(el("div", "", `${ev.transcript.length} réplique(s) échangée(s). Une fin sur désaccord est négative.`));
+      banner.append(el("div", "rdelta",
+        `Estime entre ${names.replace(" & ", " et ")} : ${fmt(ev.affinity_before)} → ${fmt(ev.affinity_after)} (−${fmt(Math.abs(da))}).`));
+      box.append(banner);
+    } else {
     const end = ev.end_reason ? `fin : ${ev.end_reason} · ${ev.transcript.length} réplique(s) · ` : "";
     talkLine(`${end}affinité ${fmt(ev.affinity_before)} → ${fmt(ev.affinity_after)} (${da >= 0 ? "+" : ""}${fmt(da)})`,
              "tnote" + (ev.end_reason && ev.end_reason.startsWith("consensus") ? " end" : ""));
+    }
   }
   box.scrollTop = box.scrollHeight;
   // l'affinité de la paire est mise à jour côté serveur : on la reflète ici
-  if (S.meta && ev.affinity_after != null){
+  if (S.meta && ev.type === "refusal" && ev.esteem_lowered_for != null){
+    const rej = ev.esteem_lowered_for, ref = rej === j.a ? j.b : j.a;
+    S.meta.rebuff = S.meta.rebuff || {};
+    const base = (S.meta.affinity || {})[affinityKey(rej, ref)] ?? S.meta.affinity_default ?? 0.5;
+    S.meta.rebuff[`${rej}:${ref}`] = ev.affinity_after - base;   // décalage dirigé
+    if (S.sel) renderAffinity(S.sel);
+  } else if (S.meta && ev.affinity_after != null){
     S.meta.affinity = S.meta.affinity || {};
     S.meta.affinity[affinityKey(j.a, j.b)] = ev.affinity_after;
     if (S.sel) renderAffinity(S.sel);
   }
   for (const id of [j.a, j.b]){ const m = MOTION.get(id); if (m) m.hopVz = Math.max(m.hopVz || 0, 0.34); }
   if (ev.type === "refusal") bubblesFor(sum);
-  else for (const t of ev.transcript.slice(TALK_SEEN)) addBubble(t.speaker, " ".join(t.text.split()), "talk", 0);
+  else for (const t of ev.transcript.slice(TALK_SEEN)) addBubble(t.speaker, t.text.split(/\s+/).filter(Boolean).join(" "), "talk", 0);
   if (!ATLAS_RAF) drawAtlasFrame(ATLAS_T);
 }
 
@@ -2896,6 +3048,7 @@ $("#cattrs").addEventListener("wheel", e => {
 }, { passive: false });
 
 $("#talkGo").onclick = startTalk;
+$("#talkStop").onclick = stopTalk;
 $("#talkWith").onkeydown = e => { if (e.key === "Enter") startTalk(); };
 $("#talkRandom").onclick = () => {
   const pool = S.agents.filter(a => a.id !== S.sel);
@@ -2972,6 +3125,7 @@ def main() -> int:
         print("\narrêt.")
     finally:
         httpd.server_close()
+        stop_second_ollama()
     return 0
 
 

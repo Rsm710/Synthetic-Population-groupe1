@@ -44,6 +44,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import sys
 import time
@@ -153,6 +154,70 @@ def _clip01(value: float) -> float:
 
 
 # ------------------------------------------------------------------- moteur
+
+# Dérives observées sur les petits modèles : format « exercice de manuel » et
+# réplique écrite pour l'interlocuteur.
+_DRIFT = re.compile(
+    r"(Question de suivi|Questions? de suivi|Elaborated|Follow[- ]?up|"
+    r"Exercice|Solution\s*:|\n\s*>\s)", re.I)
+
+
+# Balise d'arrêt : un agent qui n'est plus d'accord clôt la discussion avec elle.
+END_DISAGREEMENT_TAG = "[FIN : DÉSACCORD]"
+_END_DISAGREEMENT = re.compile(r"\[\s*FIN\s*[:\-]?\s*D[ÉE]SACCORD\s*\]", re.I)
+
+
+def split_disagreement(text: str) -> tuple[str, bool]:
+    """Retire la balise de fin sur désaccord ; renvoie (texte, balise présente)."""
+    if not _END_DISAGREEMENT.search(text or ""):
+        return text, False
+    return _END_DISAGREEMENT.sub("", text).strip(), True
+
+
+SILENCE = "(silence)"
+MAX_SILENT_STREAK = 2          # répliques vides d'affilée avant d'arrêter
+DEGENERATE_RATIO_FAIL = 0.25   # part de répliques vides qui rend la discussion négative
+
+
+def is_degenerate(text: str) -> bool:
+    """Réplique vide, « (silence) » ou illisible (caractères de remplacement…)."""
+    stripped = (text or "").strip()
+    if stripped == SILENCE:
+        return True
+    return len(re.findall(r"[A-Za-zÀ-ÿ]", stripped)) < 3
+
+
+def degenerate_ratio(transcript: list[dict]) -> float:
+    if not transcript:
+        return 0.0
+    return sum(is_degenerate(t.get("text", "")) for t in transcript) / len(transcript)
+
+
+def _stop_words(order: list[dict]) -> list[str]:
+    stops = ["Question de suivi", "Elaborated textbook", "Follow-up question"]
+    for a in order:
+        stops += [f"\n{a['prenom']} :", f"\n{a['prenom']}:"]
+    return stops[:16]
+
+
+def _clean_reply(text: str, speaker: dict, order: list[dict]) -> str:
+    text = (text or "").strip()
+    own = re.escape(speaker["prenom"])
+    text = re.sub(rf"^{own}\s*:\s*", "", text)           # « Alex : » en tête
+    m = _DRIFT.search(text)
+    if m and m.start() > 0:
+        text = text[:m.start()]
+    for a in order:                                          # parle pour l'autre
+        if a["id"] != speaker["id"]:
+            m = re.search(rf"\n\s*{re.escape(a['prenom'])}\s*:", text)
+            if m:
+                text = text[:m.start()]
+    return text.strip()
+
+
+class ConversationCancelled(Exception):
+    """Levée dans le flux de tokens quand l'utilisateur interrompt la discussion."""
+
 
 class Simulation:
     def __init__(
@@ -274,6 +339,9 @@ class Simulation:
         # Affinité symétrique entre deux agents, 0 (froide) à 1 (forte).
         # Les paires non modifiées valent DEFAULT_AFFINITY.
         self.affinity: dict[tuple[int, int], float] = {}
+        # Estime dirigée : (agent rejeté, agent qui a refusé) -> décalage <= 0.
+        # Un refus ne touche que l'estime de la personne éconduite pour l'autre.
+        self.rebuff: dict[tuple[int, int], float] = {}
         # Groupes persistants : id stable -> membres et cohésion.
         self.groups: dict[str, dict] = {}
         self.group_no = 0
@@ -362,6 +430,14 @@ class Simulation:
                 continue
             if aid in self.by_id and bid in self.by_id and aid != bid:
                 self.set_affinity(aid, bid, score)
+        for key, value in (data.get("rebuff") or {}).items():
+            try:
+                aid, bid = (int(part) for part in str(key).split(":", 1))
+                offset = float(value)
+            except (TypeError, ValueError):
+                continue
+            if aid in self.by_id and bid in self.by_id and aid != bid and offset < 0:
+                self.rebuff[(aid, bid)] = max(-1.0, offset)
         for tid in (data.get("recent_topics") or []):
             if isinstance(tid, str) and tid:
                 self.recent_topics.append(tid)
@@ -460,6 +536,8 @@ class Simulation:
             "recent_topics": list(self.recent_topics),
             "affinity": {f"{a}:{b}": round(v, 4)
                          for (a, b), v in sorted(self.affinity.items())},
+            "rebuff": {f"{a}:{b}": round(v, 4)
+                       for (a, b), v in sorted(self.rebuff.items())},
             "groups": self._group_state(),
             "opinions": {
                 str(aid): {tid: round(value, 4)
@@ -502,6 +580,20 @@ class Simulation:
     def adjust_affinity(self, aid: int, bid: int, delta: float) -> float:
         return self.set_affinity(aid, bid, self.affinity_between(aid, bid) + delta)
 
+    def esteem(self, holder: int, target: int) -> float:
+        """Estime de ``holder`` pour ``target`` : affinité de la paire moins
+        l'éventuel rejet subi (dirigé, jamais dans l'autre sens)."""
+        value = self.affinity_between(holder, target) + self.rebuff.get((holder, target), 0.0)
+        return max(0.0, min(1.0, value))
+
+    def rebuff_esteem(self, rejected: int, refuser: int, delta: float) -> float:
+        """Fait baisser l'estime de ``rejected`` pour ``refuser`` seulement."""
+        key = (rejected, refuser)
+        current = self.esteem(rejected, refuser)
+        new = max(0.0, current + delta)
+        self.rebuff[key] = self.rebuff.get(key, 0.0) + (new - current)
+        return self.esteem(rejected, refuser)
+
     @staticmethod
     def _affinity_factor(affinity: float) -> float:
         """Multiplicateur de proximité : faible affinité reste possible."""
@@ -522,7 +614,8 @@ class Simulation:
         return max(0.0, min(1.0, probability))
 
     def _affinity_delta(self, topic: dict, transcript: list[dict],
-                        turns: int, errors: list[dict]) -> float:
+                        turns: int, errors: list[dict],
+                        walked_out: bool = False) -> float:
         """Variation d'affinité après une conversation.
 
         Heuristique déterministe : une conversation complétée et cordiale
@@ -532,6 +625,10 @@ class Simulation:
             return -0.03
         if not transcript:
             return -0.02
+        if walked_out:                    # fin sur désaccord : toujours négatif
+            return -0.05 - (0.005 if topic.get("sensitive") else 0.0)
+        if degenerate_ratio(transcript) >= DEGENERATE_RATIO_FAIL:
+            return -0.04                  # trop de silences : discussion ratée
         delta = 0.02
         delta += 0.02 if len(transcript) >= turns else -0.02
         if topic.get("sensitive"):
@@ -661,6 +758,9 @@ class Simulation:
 
     # ----- espace et sélection
 
+    hosts: dict = {}      # id agent -> URL Ollama dédiée (instance propre)
+    deep: bool = False
+
     def model_for(self, agent: dict) -> str:
         """Modèle utilisé pour cet agent (surcharge possible par agent)."""
         return self.agent_models.get(agent["id"], self.model)
@@ -716,7 +816,7 @@ class Simulation:
         weights = [
             max(1e-12, math.exp(-distance(here, self.positions[aid]) /
                                 self.distance_scale) *
-                self._affinity_factor(self.affinity_between(initiator_id, aid)))
+                self._affinity_factor(self.esteem(initiator_id, aid)))
             for aid in others
         ]
         return others, weights
@@ -780,11 +880,23 @@ class Simulation:
             "\n\nRègles de conversation : tu discutes avec " + others +
             " sur le sujet « " + topic["text"] + " ». "
             "Réponds directement à la dernière réplique de ton interlocuteur, "
-            "en 1 à 3 phrases, à la première personne. Ne répète pas ce qu'il "
+            + ("en 3 à 6 phrases, à la première personne : creuse les raisons, "
+               "donne des exemples vécus, conteste ou nuance ce qui te semble "
+               "faible, et relance sur un point que tu juges important. "
+               if getattr(self, "deep", False) else
+               "en 1 à 3 phrases, à la première personne. ") +
+            "Ne répète pas ce qu'il "
             "vient de dire : fais avancer la discussion avec un argument, un "
             "exemple concret ou une question. Pas de formule creuse (« C'est "
-            "vrai », « Je comprends », « Intéressant »). Si vous êtes clairement "
-            "tombés d'accord, ou en désaccord définitif, dis-le franchement. Ne "
+            "vrai », « Je comprends », « Intéressant »). Évite de répéter « Tu as "
+            "tout à fait raison » ou d'abonder trop vite dans son sens : si tu n'es "
+            "pas d'accord, contre-argumente franchement, avec tes propres raisons, "
+            "et cherche à le convaincre. Quand la discussion arrive à son terme, "
+            "conclus clairement : soit tu es d'accord avec lui, soit tu ne l'es pas. "
+            "Si tu n'es plus d'accord et que tu ne veux plus continuer, arrête la "
+            "discussion : dis clairement que tu n'es pas d'accord, puis termine ta "
+            f"réplique par {END_DISAGREEMENT_TAG}. Une discussion qui s'arrête ainsi "
+            "est un échec, ne l'utilise pas à la légère. Ne "
             "dis jamais que tu es une IA, un modèle de langage ou un agent synthétique."
         ) + memory_note
         session_agent = dict(agent)
@@ -857,6 +969,8 @@ class Simulation:
                 "name": f"{initiator['prenom']} {initiator['nom']}",
             },
             "distance": round(dist, 4),
+            # estime dirigée : celle de l'invitant éconduit pour le refuseur
+            "esteem_lowered_for": initiator["id"],
             "affinity_before": round(affinity_before, 4),
             "affinity_after": round(affinity_after, 4),
             "affinity_delta": round(affinity_after - affinity_before, 4),
@@ -1025,7 +1139,9 @@ class Simulation:
 
         ``live`` (facultatif) : ``on_token(speaker_id, piece)``,
         ``on_turn(turn)``, ``on_start(job)`` et ``stop_on_consensus`` pour suivre
-        la conversation en direct et l'arrêter dès un consensus.
+        la conversation en direct et l'arrêter dès un consensus. ``cancel``
+        (un ``threading.Event``) interrompt la discussion : elle est alors
+        abandonnée sans aucun effet (affinités, opinions et mémoire inchangées).
 
         ``initiator`` et ``partner`` acceptent un agent (dict), un id, une clé
         d'identité, un nom « Prénom Nom », ou None pour un tirage aléatoire.
@@ -1078,7 +1194,41 @@ class Simulation:
         job.update({k: v for k, v in (live or {}).items() if k != "on_start"})
         if live and live.get("on_start"):
             live["on_start"](job)
-        return self._finish_conversation(job, self._generate_conversation(job))
+        generation = self._generate_conversation(job)
+        if generation.get("cancelled"):
+            return self._cancelled_event(job, generation)
+        return self._finish_conversation(job, generation)
+
+    def _cancelled_event(self, job: dict, generation: dict) -> dict:
+        """Événement d'une discussion interrompue : aucun effet sur l'état.
+
+        Ni affinité, ni opinions, ni mémoire de paire, ni statistiques, ni
+        journal : on renvoie seulement ce qui a été dit pour l'affichage.
+        """
+        affinity = job["affinity_before"]
+        return {
+            "type": "conversation",
+            "conversation_id": job["cid"],
+            "tick": self.tick,
+            "mode": job["mode"],
+            "topic": job["topic"],
+            "participants": [
+                {"id": a["id"], "name": f"{a['prenom']} {a['nom']}",
+                 "model": self.model_for(a),
+                 "session": job["sessions"][a["id"]]["session_id"]}
+                for a in job["people"]
+            ],
+            "distance": round(job["dist"], 4),
+            "affinity_before": round(affinity, 4),
+            "affinity_after": round(affinity, 4),
+            "affinity_delta": 0.0,
+            "turns_requested": job["turns"],
+            "transcript": generation["transcript"],
+            "completed": False,
+            "cancelled": True,
+            "end_reason": "interrompue",
+            "errors": [],
+        }
 
     def _prepare_conversation(self, *, initiator=None, partner=None,
                               topic=None, turns=None, mode: str = "random",
@@ -1138,7 +1288,9 @@ class Simulation:
             if (refusal_probability > 0
                     and self.rng.random() < refusal_probability):
                 reason = self._refusal_reason()
-                affinity_after = self.adjust_affinity(
+                # Seul l'invitant éconduit perd de l'estime pour le refuseur.
+                affinity_before = self.esteem(initiator["id"], partner["id"])
+                affinity_after = self.rebuff_esteem(
                     initiator["id"], partner["id"], -0.02)
                 event = self._refusal_event(
                     cid, initiator, partner, dist, mode, reason,
@@ -1152,9 +1304,9 @@ class Simulation:
                           f"distance {dist:.3f} · "
                           f"affinité {affinity_before:.2f}")
                     print(f"  {partner['prenom']}> refuse de discuter avec "
-                          f"{initiator['prenom']} ({reason}) · "
-                          f"affinité {affinity_before:.2f} → "
-                          f"{affinity_after:.2f}")
+                          f"{initiator['prenom']} ({reason}) · estime de "
+                          f"{initiator['prenom']} pour {partner['prenom']} "
+                          f"{affinity_before:.2f} → {affinity_after:.2f}")
                 return {"refused": True, "event": event}
 
         topic = self._resolve_topic(topic, people)
@@ -1229,10 +1381,17 @@ class Simulation:
         verbose = self.verbose and not quiet
         on_token = job.get("on_token")      # flux en direct (GUI)
         on_turn = job.get("on_turn")
+        cancel = job.get("cancel")          # threading.Event : arrêt demandé
         transcript: list[dict] = []
         errors: list[dict] = []
         end_reason = None
+        cancelled = False
+        ended_by = None
+        silent_streak = 0
         for turn in range(turns):
+            if cancel is not None and cancel.is_set():
+                cancelled = True
+                break
             speaker = order[turn % len(order)]
             session = sessions[speaker["id"]]
             model = session["model"]
@@ -1252,6 +1411,8 @@ class Simulation:
                         print(f"  {speaker['prenom']}> ", end="", flush=True)
 
                     def _token(piece, _sp=speaker, _print=do_stream):
+                        if cancel is not None and cancel.is_set():
+                            raise ConversationCancelled()
                         if _print:
                             print(piece, end="", flush=True)
                         if on_token:
@@ -1261,12 +1422,17 @@ class Simulation:
                         session["agent"], sent, self.provider, model,
                         temperature=self.temperature, max_tokens=self.max_tokens,
                         seed=self.seed + job["number"] * 1000 + turn,
+                        host=self.hosts.get(speaker["id"]),
+                        stop=_stop_words(order),
                         stream=do_stream or bool(on_token),
                         on_token=_token if (do_stream or on_token) else None)
                     if do_stream:
                         print()
                     elif verbose:
                         print(f"  {speaker['prenom']}> {text}")
+            except ConversationCancelled:
+                cancelled = True
+                break
             except chat_agent.LLMError as exc:
                 if verbose and self.provider != "mock" and self.stream:
                     print()
@@ -1275,9 +1441,17 @@ class Simulation:
                 if verbose:
                     print(f"  erreur : {exc}", file=sys.stderr)
                 break
-            text = (text or "").strip()
-            if not text:
-                text = "(silence)"
+            if cancel is not None and cancel.is_set():   # arrêt pendant l'appel
+                cancelled = True
+                break
+            text = _clean_reply(text, speaker, order)
+            text, walked_out = split_disagreement(text)
+            if walked_out and not any(t["speaker"] == speaker["id"] for t in transcript):
+                walked_out = False        # impossible de claquer la porte dès sa 1re réplique
+            if walked_out and not text:
+                text = "Je ne suis pas d'accord, arrêtons-là."
+            elif is_degenerate(text):
+                text = SILENCE
             transcript.append({"speaker": speaker["id"],
                                "name": f"{speaker['prenom']} {speaker['nom']}",
                                "model": model,
@@ -1291,10 +1465,20 @@ class Simulation:
                 else:
                     other["history"].append({
                         "role": "user",
-                        "content": f"{speaker['prenom']} : {text}",
+                        # À deux, pas de préfixe : le modèle ne l'imite pas.
+                        "content": (f"{speaker['prenom']} : {text}"
+                                    if len(order) > 2 else text),
                     })
             if on_turn:
                 on_turn(transcript[-1])
+            if walked_out:
+                end_reason = "désaccord"
+                ended_by = speaker["id"]
+                break
+            silent_streak = silent_streak + 1 if text == SILENCE else 0
+            if silent_streak >= MAX_SILENT_STREAK:
+                end_reason = "silence"
+                break
             if job.get("stop_on_consensus"):
                 found = consensus(transcript, len(order))
                 if found:
@@ -1302,7 +1486,11 @@ class Simulation:
                     break
         if end_reason is None and not errors:
             end_reason = f"limite de {turns} échanges"
-        return {"transcript": transcript, "errors": errors, "end_reason": end_reason}
+        if cancelled:
+            return {"transcript": transcript, "errors": [],
+                    "end_reason": "interrompue", "cancelled": True}
+        return {"transcript": transcript, "errors": errors, "end_reason": end_reason,
+                "ended_by": ended_by}
 
     def _finish_conversation(self, job: dict, generation: dict) -> dict:
         """Applique les effets d'une conversation et journalise son événement."""
@@ -1320,11 +1508,16 @@ class Simulation:
         quiet = job.get("quiet", False)
         verbose = self.verbose and not quiet
 
-        affinity_delta = self._affinity_delta(topic, transcript, turns, errors)
+        walked_out = generation.get("end_reason") == "désaccord"
+        affinity_delta = self._affinity_delta(topic, transcript, turns, errors,
+                                              walked_out)
         spread, _ = self._opinion_spread(people, topic["id"])
         agreement = 1.0 - spread
-        affinity_delta = max(-0.08, min(0.08,
-                                        affinity_delta + (agreement - 0.5) * 0.03))
+        failed = walked_out or degenerate_ratio(transcript) >= DEGENERATE_RATIO_FAIL
+        if failed:                        # désaccord ou silences : négatif quoi qu'il arrive
+            affinity_delta = min(-0.03, affinity_delta)
+        else:
+            affinity_delta = max(-0.08, min(0.08, affinity_delta + (agreement - 0.5) * 0.03))
         opinions_before, opinions_after = self._update_opinions(
             people, topic, affinity_before)
         self._remember_conversation(people, topic, affinity_delta)
@@ -1387,10 +1580,11 @@ class Simulation:
                                for aid, v in sorted(opinions_after.items())},
             "turns_requested": turns,
             "transcript": transcript,
-            "completed": (len(transcript) == turns
+            "completed": (len(transcript) == turns or walked_out
                           or str(generation.get("end_reason") or "").startswith("consensus"))
                          and not errors,
             "end_reason": generation.get("end_reason"),
+            "ended_by": generation.get("ended_by"),
             "errors": errors,
         }
         self._write_transcript(cid, event)
@@ -1486,6 +1680,19 @@ def _sample_agents(agents: list[dict], limit: int | None, seed: int) -> list[dic
         return agents
     chosen = random.Random(seed).sample(agents, limit)
     return sorted(chosen, key=lambda a: a["id"])
+
+
+def _parse_agent_hosts(values: list[str]) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for item in values:
+        if "=" not in item:
+            raise SystemExit(f"--agent-host attendu sous la forme ID=URL, reçu {item!r}")
+        key, url = item.split("=", 1)
+        try:
+            out[int(key)] = url.strip()
+        except ValueError:
+            raise SystemExit(f"Identifiant d'agent invalide : {key!r}") from None
+    return out
 
 
 def _parse_agent_models(values: list[str]) -> dict[int, str]:
@@ -1602,6 +1809,9 @@ def main() -> int:
                    help="désactive l'affichage des tokens en direct")
     p.add_argument("--agent-model", action="append", default=[], metavar="ID=MODEL",
                    help="modèle propre à un agent (répétable), ex. --agent-model 12=qwen2.5:3b")
+    p.add_argument("--agent-host", action="append", default=[], metavar="ID=URL",
+                   help="instance Ollama propre à un agent (répétable), "
+                        "ex. --agent-host 2=http://127.0.0.1:11436")
     p.add_argument("--limit", type=int, default=None,
                    help="utiliser seulement N agents (échantillon seedé)")
     p.add_argument("--list-topics", action="store_true",
@@ -1620,6 +1830,7 @@ def main() -> int:
     all_agents = load_agents(args.agents)
     model = _default_model(args.provider, args.model)
     agent_models = _parse_agent_models(args.agent_model)
+    agent_hosts = _parse_agent_hosts(args.agent_host)
     talk = args.talk is not None
     run_id = args.run_id or (
         f"manual-{time.strftime('%Y%m%d-%H%M%S')}-s{args.seed}" if talk
@@ -1673,6 +1884,7 @@ def main() -> int:
             max_context_turns=args.max_context_turns, stream=not args.no_stream,
             refusal_rate=args.refusal_rate,
             agent_models=agent_models, verbose=not args.quiet, **group_kwargs)
+        sim.hosts = agent_hosts
         if resume_data is None:
             sim.tick = 1
         if not args.quiet:
@@ -1721,6 +1933,7 @@ def main() -> int:
         max_context_turns=args.max_context_turns, stream=not args.no_stream,
         refusal_rate=args.refusal_rate,
         agent_models=agent_models, verbose=not args.quiet, **group_kwargs)
+    sim.hosts = agent_hosts
     if not args.quiet:
         print(f"{len(agents)} agents · {len(topics)} sujets · seed {args.seed} · "
               f"{args.provider}/{model}")

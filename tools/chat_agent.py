@@ -20,6 +20,7 @@ Exemples :
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import random
@@ -196,8 +197,9 @@ def call_openai(messages: list[dict], model: str, temperature: float = 0.8, *,
 def call_ollama(messages: list[dict], model: str, temperature: float = 0.8, *,
                 max_tokens: int | None = None, seed: int | None = None,
                 stream: bool = False, on_token=None, timeout: float = 300,
-                retries: int = 2) -> str:
-    base = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+                retries: int = 2, host: str | None = None,
+                stop: list[str] | None = None) -> str:
+    base = (host or os.environ.get("OLLAMA_HOST", "http://localhost:11434")).rstrip("/")
     # num_ctx : le défaut peut être trop petit et tronquer la persona dès que
     # l'historique grandit (échec silencieux). On le fixe explicitement.
     num_ctx = int(os.environ.get("OLLAMA_NUM_CTX", "4096"))
@@ -206,6 +208,8 @@ def call_ollama(messages: list[dict], model: str, temperature: float = 0.8, *,
         options["num_predict"] = max_tokens
     if seed is not None:
         options["seed"] = seed
+    if stop:
+        options["stop"] = stop
     payload: dict = {"model": model, "messages": messages, "stream": stream,
                      "options": options}
     # Les modèles « reasoning » (qwen3, deepseek-r1…) brûlent le budget en réflexion
@@ -240,6 +244,13 @@ def call_ollama(messages: list[dict], model: str, temperature: float = 0.8, *,
                 time.sleep(_backoff(attempt))
                 continue
             raise LLMError(f"Ollama injoignable ({base}) : {e.reason}. Lance `ollama serve`.")
+        except (http.client.HTTPException, ConnectionError, TimeoutError) as e:
+            # Connexion coupée en pleine génération (RemoteDisconnected, reset...).
+            last = f"{type(e).__name__}: {e}"
+            if attempt < retries:
+                time.sleep(_backoff(attempt))
+                continue
+            raise LLMError(f"Ollama : connexion perdue ({last})")
     raise LLMError(f"Ollama : échec après {retries + 1} essais ({last})")
 
 
@@ -253,7 +264,8 @@ def call_mock(agent: dict, messages: list[dict]) -> str:
 
 def respond(agent: dict, history: list[dict], provider: str, model: str,
             temperature: float = 0.8, max_tokens: int | None = None,
-            seed: int | None = None, stream: bool = False, on_token=None) -> str:
+            seed: int | None = None, stream: bool = False, on_token=None,
+            host: str | None = None, stop: list[str] | None = None) -> str:
     messages = build_messages(agent, history)
     if provider == "mock":
         answer = call_mock(agent, messages)
@@ -265,7 +277,8 @@ def respond(agent: dict, history: list[dict], provider: str, model: str,
                            seed=seed, stream=stream, on_token=on_token)
     if provider == "ollama":
         return call_ollama(messages, model, temperature, max_tokens=max_tokens,
-                           seed=seed, stream=stream, on_token=on_token)
+                           seed=seed, stream=stream, on_token=on_token,
+                           host=host, stop=stop)
     raise LLMError(f"Fournisseur inconnu : {provider}")
 
 
