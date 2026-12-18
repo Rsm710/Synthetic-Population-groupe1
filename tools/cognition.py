@@ -200,8 +200,12 @@ class CognitionConfig:
             raise ValueError("recency_decay must be in (0, 1].")
         if self.retrieval_k < 1:
             raise ValueError("retrieval_k must be >= 1.")
-        if self.reflect_threshold <= 0:
-            raise ValueError("reflect_threshold must be > 0.")
+        if not math.isfinite(self.reflect_threshold) or self.reflect_threshold <= 0:
+            raise ValueError("reflect_threshold must be finite and > 0.")
+        for name in ("w_recency", "w_importance", "w_relevance"):
+            weight = getattr(self, name)
+            if not math.isfinite(weight) or weight < 0:
+                raise ValueError(f"{name} must be finite and >= 0.")
         if self.reflect_recent_n < 1:
             raise ValueError("reflect_recent_n must be >= 1.")
         if self.reflect_questions < 1:
@@ -292,6 +296,7 @@ class PlanItem:
     location: str
     status: str = "planned"
     detail: str = ""
+    steps: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -301,6 +306,7 @@ class PlanItem:
             "location": self.location,
             "status": self.status,
             "detail": self.detail,
+            "steps": list(self.steps),
         }
 
     @classmethod
@@ -320,6 +326,8 @@ class PlanItem:
         if status not in VALID_PLAN_STATUSES:
             status = "planned"
         detail = str(data.get("detail") or "").strip()
+        raw_steps = data.get("steps")
+        steps = [s for s in raw_steps if isinstance(s, str) and s.strip()] if isinstance(raw_steps, list) else []
         return cls(
             start_minute=start_minute,
             duration_minutes=duration,
@@ -327,6 +335,7 @@ class PlanItem:
             location=location,
             status=status,
             detail=detail,
+            steps=steps,
         )
 
 
@@ -454,7 +463,7 @@ def _parse_daily_plan(text: str) -> list[PlanItem]:
         if "|" not in line:
             continue
         parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 4:
+        if len(parts) != 6:
             continue
         time_match = _TIME_RE.search(parts[0])
         if not time_match:
@@ -468,8 +477,9 @@ def _parse_daily_plan(text: str) -> list[PlanItem]:
         duration = max(5, min(720, int(dur_digits.group(0))))
         location = parts[2] or "quartier"
         activity = parts[3]
-        detail = parts[4] if len(parts) >= 5 else ""
-        if not activity:
+        detail = parts[4]
+        steps = [_truncate_text(step.strip(), 80) for step in parts[5].split(";") if step.strip()]
+        if not activity or len(steps) < 2:
             continue
         items.append(PlanItem(
             start_minute=hour * 60 + minute,
@@ -478,6 +488,7 @@ def _parse_daily_plan(text: str) -> list[PlanItem]:
             location=_truncate_text(location, 50),
             status="planned",
             detail=_truncate_text(detail, 140),
+            steps=steps[:3],
         ))
     items.sort(key=lambda it: it.start_minute)
     return items[:8]
@@ -916,21 +927,22 @@ class CognitionEngine:
         rng: random.Random,
         errors: list[dict],
     ) -> DailyPlan:
-        fallback = self._heuristic_daily_plan(agent, day, rng)
+        reflections = [m.content for m in self.state_for(int(agent["id"])).memories if m.kind == "reflection"][-2:]
+        fallback = self._heuristic_daily_plan(agent, day, rng, reflections)
         if self.llm_caller is None:
             return fallback
 
-        reflections = [m.content for m in self.state_for(int(agent["id"])).memories if m.kind == "reflection"][-2:]
         refl_block = ("\nRéflexions récentes : " + " | ".join(reflections)) if reflections else ""
         sys_prompt = (
             "Tu établis le planning journalier réaliste d'un habitant. "
-            "Réponds avec 4 à 6 lignes au format exact : HH:MM | durée_min | lieu | activité | détail"
+            "Réponds avec 4 à 6 lignes au format : "
+            "HH:MM | durée_min | lieu | activité | détail | étape 1 ; étape 2"
         )
         user_prompt = (
             f"Jour {day + 1}. Profil : {_truncate_text(str(agent.get('persona') or ''), 320)}"
             f"{refl_block}\nPlanning :"
         )
-        raw = self._call_llm("daily_plan", agent, sys_prompt, user_prompt, tick, 400 + day, 220, errors)
+        raw = self._call_llm("daily_plan", agent, sys_prompt, user_prompt, tick, 400 + day, 320, errors)
         if raw is None:
             return fallback
         items = _parse_daily_plan(raw)
@@ -940,34 +952,48 @@ class CognitionEngine:
         return DailyPlan(day=day, items=items, source="llm")
 
     @staticmethod
-    def _heuristic_daily_plan(agent: dict, day: int, rng: random.Random) -> DailyPlan:
+    def _heuristic_daily_plan(agent: dict, day: int, rng: random.Random, reflections: list[str]) -> DailyPlan:
         attrs = agent.get("attributes") or {}
         ocean = agent.get("ocean") or {}
         age_val = str(attrs.get("A9") or "")
-        extraversion = float(ocean.get("E", 3.0)) if isinstance(ocean, dict) else 3.0
+        scores = ocean.get("scores", ocean) if isinstance(ocean, dict) else {}
+        extraversion = float(scores.get("E", 3.0)) if isinstance(scores, dict) else 3.0
         jitter = rng.randint(-15, 15)
 
-        if "v2" in age_val:
+        if age_val == "v2" or attrs.get("classe_age") == "60 ans et plus":
             morning_activity = "courses au marché et lecture"
             morning_loc = "place du marché"
+            morning_steps = ["Faire les courses", "Lire au calme"]
         else:
             morning_activity = "travail ou démarches personnelles"
             morning_loc = "bureau"
+            morning_steps = ["Lister les tâches du jour", "Traiter la priorité du matin"]
 
         if extraversion >= 3.5:
             afternoon_activity = "retrouver des voisins au café"
             afternoon_loc = "café du quartier"
+            afternoon_steps = ["Prendre des nouvelles des voisins", "Discuter de la vie du quartier"]
         else:
             afternoon_activity = "marche calme et lectures personnelles"
             afternoon_loc = "parc"
+            afternoon_steps = ["Marcher dans le parc", "Lire sur un banc"]
 
         items = [
-            PlanItem(max(360, 480 + jitter), 60, "petit-déjeuner et préparation", "domicile", "planned"),
-            PlanItem(max(480, 570 + jitter), 180, morning_activity, morning_loc, "planned"),
-            PlanItem(750, 75, "déjeuner et pause", "domicile", "planned"),
-            PlanItem(870, 150, afternoon_activity, afternoon_loc, "planned"),
-            PlanItem(1140, 120, "dîner et détente", "domicile", "planned"),
+            PlanItem(480 + jitter, 60, "petit-déjeuner et préparation", "domicile",
+                     steps=["Prendre le petit-déjeuner", "Se préparer à sortir"]),
+            PlanItem(570 + jitter, 180 - jitter, morning_activity, morning_loc, steps=morning_steps),
+            PlanItem(750, 75, "déjeuner et pause", "domicile",
+                     steps=["Préparer le déjeuner", "Se reposer après le repas"]),
+            PlanItem(870, 150, afternoon_activity, afternoon_loc, steps=afternoon_steps),
         ]
+        if reflections:
+            items.append(PlanItem(
+                1050, 30, "Donner suite aux réflexions récentes", "domicile",
+                detail=_truncate_text(" | ".join(reflections), 140),
+                steps=["Relire les réflexions", "Choisir une action à essayer demain"],
+            ))
+        items.append(PlanItem(1140, 120, "dîner et détente", "domicile",
+                              steps=["Préparer le dîner", "Se détendre après le repas"]))
         return DailyPlan(day=day, items=items, source="heuristic")
 
     def current_activity(self, agent_id: int, tick: int) -> PlanItem | None:
@@ -1025,6 +1051,7 @@ class CognitionEngine:
         active.activity = new_activity
         active.status = "adjusted"
         active.detail = reason
+        active.steps.clear()
         note = f"J'adapte mon programme ({old_activity} -> {new_activity}) : {reason or 'suite à un échange récent'}."
         self.add_memory(
             aid,
@@ -1124,6 +1151,10 @@ class CognitionEngine:
                     f"Moment : jour {day + 1}, {_format_minute(mod)} — "
                     f"activité en cours : {active.activity} ({active.location})."
                 )
+                if active.steps:
+                    parts.append(f"Étapes : {' ; '.join(active.steps)}.")
+                if active.detail:
+                    parts.append(f"Détail : {active.detail}")
 
         topic_text = str(topic.get("text") or "")
         topic_id = topic.get("id")

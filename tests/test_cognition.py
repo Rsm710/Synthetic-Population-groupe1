@@ -34,6 +34,13 @@ def _make_agent(aid: int, prenom: str, nom: str, *, age_val: str = "v1", extrave
 
 
 class CognitionCoreTest(unittest.TestCase):
+    def test_scoring_config_rejects_non_finite_and_negative_values(self):
+        for field in ("reflect_threshold", "w_recency", "w_importance", "w_relevance"):
+            for value in (float("nan"), float("inf"), float("-inf"), -1):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaisesRegex(ValueError, field):
+                        cognition.CognitionConfig(**{field: value})
+
     def test_memory_stream_add_and_bounded_pruning(self):
         cfg = cognition.CognitionConfig(max_memories_per_agent=12)
         engine = cognition.CognitionEngine(cfg, seed=0)
@@ -157,11 +164,44 @@ class CognitionCoreTest(unittest.TestCase):
         )
         self.assertIsNotNone(adj)
         self.assertEqual(active.status, "adjusted")
+        self.assertEqual(active.steps, [])
         self.assertTrue(any(m.kind == "plan" and "->" in m.content for m in engine.state_for(1).memories))
 
         # Day rollover: tick=33 -> 1980 min -> day=1, 09:00
         plan_day2 = engine.ensure_daily_plan(alice, tick=33, rng=rng, errors=errors)
         self.assertEqual(plan_day2.day, 1)
+        self.assertEqual(errors, [])
+
+    def test_heuristic_plan_uses_dataset_ocean_scores_and_recent_reflections(self):
+        engine = cognition.CognitionEngine(cognition.CognitionConfig(minutes_per_tick=15))
+        topic = {"id": "t1", "text": "Transports"}
+        insight = "Je veux proposer un trajet partagé à mes voisins."
+        errors: list[dict] = []
+        for index, dataset in enumerate(("agents_ocean", "agents_mix")):
+            with self.subTest(dataset=dataset):
+                agents = social_sim.load_agents(ROOT / dataset / "agents.jsonl")
+                quiet = min(agents, key=lambda a: a["ocean"]["scores"]["E"])
+                social = max(agents, key=lambda a: a["ocean"]["scores"]["E"])
+                tick = 4 * (24 * index + 15)
+                quiet_plan = engine.ensure_daily_plan(quiet, tick, random.Random(7), errors)
+                social_plan = engine.ensure_daily_plan(social, tick, random.Random(7), errors)
+                self.assertEqual(engine.current_activity(quiet["id"], tick).location, "parc")
+                self.assertEqual(engine.current_activity(social["id"], tick).location, "café du quartier")
+                self.assertTrue(all(len(item.steps) >= 2 for item in quiet_plan.items + social_plan.items))
+
+        agent = _make_agent(10000, "Alice", "Martin")
+        engine.add_memory(agent["id"], 0, "reflection", insight, 8)
+        plan = engine.ensure_daily_plan(agent, 70, random.Random(7), errors)
+        active = engine.current_activity(agent["id"], 70)
+        self.assertEqual(active.detail, insight)
+        note = engine.build_context_note(agent, [agent], topic, 70, rng=random.Random(7), errors=errors)
+        self.assertIn(insight, note)
+        self.assertIn(active.steps[0], note)
+        self.assertEqual(cognition.DailyPlan.from_dict(plan.to_dict()), plan)
+        legacy = plan.to_dict()
+        for item in legacy["items"]:
+            del item["steps"]
+        self.assertEqual(cognition.DailyPlan.from_dict(legacy).items[0].steps, [])
         self.assertEqual(errors, [])
 
     def test_llm_first_success_and_graceful_fallback_on_error_or_bad_output(self):
@@ -178,9 +218,9 @@ class CognitionCoreTest(unittest.TestCase):
                 return "Je me méfie des réactions brusques de Lucas [m1, m999]."
             if "planning journalier" in sys_prompt:
                 return (
-                    "08:00 | 60 | maison | café | lecture du journal\n"
-                    "09:30 | 180 | mairie | réunion | budget quartier\n"
-                    "14:00 | 120 | parc | promenade | pause"
+                    "08:00 | 60 | maison | café | lecture du journal | préparer le café ; lire le journal\n"
+                    "09:30 | 180 | mairie | réunion | budget quartier | relire le budget ; débattre\n"
+                    "14:00 | 120 | parc | promenade | pause | marcher ; faire une pause"
                 )
             if "décides si le personnage" in sys_prompt:
                 return "ADJUST | rentrer se calmer | échange trop tendu"
@@ -204,6 +244,7 @@ class CognitionCoreTest(unittest.TestCase):
         plan = engine.ensure_daily_plan(alice, 10, random.Random(0), errors)
         self.assertEqual(plan.source, "llm")
         self.assertEqual(len(plan.items), 3)
+        self.assertEqual(plan.items[1].steps, ["relire le budget", "débattre"])
         adj = engine.react_to_event(alice, "Dispute", 10, actors=[2], walked_out=False, errors=errors)
         self.assertIsNotNone(adj)
         assert adj is not None
