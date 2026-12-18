@@ -50,6 +50,7 @@ import sys
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import fields
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -258,11 +259,11 @@ class Simulation:
         resume: dict | None = None,
         resume_source: str | None = None,
         agent_models: dict[int, str] | None = None,
-        cognition: bool = False,
-        reflect_threshold: float = 50.0,
-        minutes_per_tick: int = 15,
-        retrieval_k: int = 5,
-        plan_enabled: bool = True,
+        cognition: bool | None = None,
+        reflect_threshold: float | None = None,
+        minutes_per_tick: int | None = None,
+        retrieval_k: int | None = None,
+        plan_enabled: bool | None = None,
         verbose: bool = True,
     ):
         if len(agents) < 2:
@@ -321,11 +322,24 @@ class Simulation:
         self.state_every = max(0, int(state_every))
         self.conversations_per_tick = max(1, int(conversations_per_tick))
         self.parallel = max(1, int(parallel))
-        self.cognition_enabled = bool(cognition)
-        self.reflect_threshold = float(reflect_threshold)
-        self.minutes_per_tick = int(minutes_per_tick)
-        self.retrieval_k = int(retrieval_k)
-        self.plan_enabled = bool(plan_enabled)
+        saved_cognition = (resume or {}).get("cognition")
+        has_saved_cognition = isinstance(saved_cognition, dict)
+        self.cognition_enabled = has_saved_cognition if cognition is None else cognition
+        saved_config = saved_cognition.get("config") if has_saved_cognition else None
+        config_values = {
+            entry.name: saved_config[entry.name]
+            for entry in fields(cognition_mod.CognitionConfig)
+            if isinstance(saved_config, dict) and entry.name in saved_config
+        }
+        config_values.update({
+            name: value for name, value in {
+                "reflect_threshold": reflect_threshold,
+                "minutes_per_tick": minutes_per_tick,
+                "retrieval_k": retrieval_k,
+                "plan_enabled": plan_enabled,
+            }.items() if value is not None
+        })
+        self.cognition_config = cognition_mod.CognitionConfig(**config_values)
         self.verbose = verbose
 
         self.rng = random.Random(seed)
@@ -363,15 +377,9 @@ class Simulation:
         self.memory: dict[tuple[int, int], dict] = {}
         self.cognition_engine: cognition_mod.CognitionEngine | None = None
         if self.cognition_enabled:
-            cog_cfg = cognition_mod.CognitionConfig(
-                minutes_per_tick=self.minutes_per_tick,
-                retrieval_k=self.retrieval_k,
-                reflect_threshold=self.reflect_threshold,
-                plan_enabled=self.plan_enabled,
-            )
             agent_names = {a["id"]: f"{a['prenom']} {a['nom']}".strip() for a in agents}
             self.cognition_engine = cognition_mod.CognitionEngine(
-                cog_cfg,
+                self.cognition_config,
                 llm_caller=None if self.provider == "mock" else self._cognition_llm_caller,
                 seed=self.seed ^ 0xC061,
                 agent_names=agent_names,
@@ -425,10 +433,10 @@ class Simulation:
             "conversations_per_tick": self.conversations_per_tick,
             "parallel": self.parallel,
             "cognition": self.cognition_enabled,
-            "reflect_threshold": self.reflect_threshold,
-            "minutes_per_tick": self.minutes_per_tick,
-            "retrieval_k": self.retrieval_k,
-            "plan_enabled": self.plan_enabled,
+            "reflect_threshold": self.cognition_config.reflect_threshold,
+            "minutes_per_tick": self.cognition_config.minutes_per_tick,
+            "retrieval_k": self.cognition_config.retrieval_k,
+            "plan_enabled": self.cognition_config.plan_enabled,
             "agent_models": {str(k): v for k, v in sorted(self.agent_models.items())},
             "n_agents": len(self.agents),
             "n_topics": len(self.topics),
@@ -595,9 +603,12 @@ class Simulation:
         if self.cognition_engine is not None:
             state["cognition"] = self.cognition_engine.to_dict()
         tmp = self.out_dir / f"state.json.tmp.{os.getpid()}"
-        tmp.write_text(
-            json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, self.out_dir / "state.json")
+        try:
+            tmp.write_text(
+                json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self.out_dir / "state.json")
+        finally:
+            tmp.unlink(missing_ok=True)
 
     # ----- affinité
 
@@ -1902,16 +1913,16 @@ def main() -> int:
                    help="nombre maximal de conversations par tick (défaut : 1)")
     p.add_argument("--parallel", type=int, default=1, metavar="N",
                    help="conversations générées en parallèle (défaut : 1)")
-    p.add_argument("--cognition", action="store_true",
+    p.add_argument("--cognition", action="store_true", default=None,
                    help="active la couche cognitive (mémoire, réflexion, planning)")
-    p.add_argument("--reflect-threshold", type=float, default=50.0,
+    p.add_argument("--reflect-threshold", type=float,
                    help="seuil d'importance cumulée pour déclencher une réflexion")
-    p.add_argument("--minutes-per-tick", type=int, default=15,
+    p.add_argument("--minutes-per-tick", type=int,
                    help="minutes simulées par tick pour l'horloge et le planning")
-    p.add_argument("--retrieval-k", type=int, default=5,
+    p.add_argument("--retrieval-k", type=int,
                    help="nombre de souvenirs rappelés par agent et par échange")
-    p.add_argument("--no-planning", action="store_true",
-                   help="désactive le planning journalier et la réaction aux événements")
+    p.add_argument("--planning", action=argparse.BooleanOptionalAction,
+                   help="active ou désactive le planning journalier et la réaction aux événements")
     p.add_argument("--talk", nargs=2, metavar=("AGENT_A", "AGENT_B"),
                    help="fait discuter deux agents puis quitte (id, clé, nom ou 'random')")
     topic_group = p.add_mutually_exclusive_group()
@@ -1988,7 +1999,7 @@ def main() -> int:
         reflect_threshold=args.reflect_threshold,
         minutes_per_tick=args.minutes_per_tick,
         retrieval_k=args.retrieval_k,
-        plan_enabled=not args.no_planning,
+        plan_enabled=args.planning,
         resume=resume_data,
         resume_source=str(resume_path) if resume_path is not None else None)
 

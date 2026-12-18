@@ -11,3 +11,15 @@
 > plans readable. Exercise the shipped datasets, invalid configuration, plan
 > round trips, and dynamic adjustments with offline unittest coverage. Report
 > the acceptance result on the issue.
+
+## Validate and repair simulation persistence (Issue #3)
+
+> Review the cognition integration against Issue #3. Restore cognition and
+> its saved configuration on CLI resume, including when the user omits
+> `--cognition`. Give explicit cognition options precedence over saved
+> settings and keep legacy state files usable with cognition off or opt-in.
+> Keep atomic replacement of `state.json` and clean up its temporary file on
+> write or replacement failure. Verify resume with the real CLI and simulate a
+> replacement failure in both modes. Keep the existing state file readable
+> and verify that a subsequent write succeeds. The event log and state file
+> remain independently written. Report the acceptance result on the issue.

@@ -417,19 +417,31 @@ class SocialSimCognitionIntegrationTest(unittest.TestCase):
         self.assertEqual(sim3.cognition_engine.states, {})
 
     def test_write_state_is_atomic_and_leaves_no_temp_file(self):
-        sim = social_sim.Simulation(
-            self.agents, self.topics, self.out_dir,
-            seed=3, provider="mock", model="mock", cognition=True, verbose=False,
-        )
-        with mock.patch("social_sim.os.replace", wraps=social_sim.os.replace) as mocked_replace:
-            sim.write_state()
-            self.assertEqual(mocked_replace.call_count, 1)
-            src, dst = mocked_replace.call_args.args
-            self.assertTrue(str(src).endswith(f"state.json.tmp.{social_sim.os.getpid()}"))
-            self.assertEqual(Path(dst), self.out_dir / "state.json")
-        self.assertTrue((self.out_dir / "state.json").exists())
-        leftovers = list(self.out_dir.glob("state.json.tmp.*"))
-        self.assertEqual(leftovers, [])
+        for enabled in (False, True):
+            with self.subTest(cognition=enabled):
+                out_dir = self.out_dir / str(enabled)
+                state_path = out_dir / "state.json"
+                sim = social_sim.Simulation(
+                    self.agents, self.topics, out_dir,
+                    seed=3, provider="mock", model="mock", cognition=enabled, verbose=False,
+                )
+                with mock.patch("social_sim.os.replace", wraps=social_sim.os.replace) as replace:
+                    sim.write_state()
+                    replace.assert_called_once_with(
+                        out_dir / f"state.json.tmp.{social_sim.os.getpid()}", state_path,
+                    )
+                self.assertEqual(list(out_dir.glob("state.json.tmp.*")), [])
+                previous = state_path.read_bytes()
+
+                sim.tick += 1
+                with mock.patch("social_sim.os.replace", side_effect=PermissionError("state locked")):
+                    with self.assertRaisesRegex(PermissionError, "state locked"):
+                        sim.write_state()
+                self.assertEqual(state_path.read_bytes(), previous)
+                self.assertEqual(list(out_dir.glob("state.json.tmp.*")), [])
+
+                sim.write_state()
+                self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["tick"], sim.tick)
 
     def test_non_mock_cognition_fallback_records_errors_without_crashing(self):
         def fake_respond(agent, history, provider, model, **kwargs):
@@ -453,28 +465,50 @@ class SocialSimCognitionIntegrationTest(unittest.TestCase):
         self.assertGreater(len(ev["errors"]), 0)
         self.assertEqual(len(ev["transcript"]), 2)
 
-    def test_cli_cognition_flags(self):
+    def test_cli_cognition_flags_and_resume(self):
         run_dir = self.out_dir / "cli_run"
-        proc = subprocess.run(
-            [
+        state_path = run_dir / "state.json"
+
+        def run_cli(*args: str) -> dict:
+            proc = subprocess.run([
                 sys.executable, str(ROOT / "tools" / "social_sim.py"),
-                "--provider", "mock", "--limit", "4", "--max-ticks", "2",
+                "--provider", "mock", "--limit", "4", "--quiet",
                 "--spark-rate", "1", "--refusal-rate", "0", "--tick-seconds", "0",
-                "--cognition", "--reflect-threshold", "12", "--minutes-per-tick", "20",
-                "--retrieval-k", "4", "--no-planning",
-                "--out", str(self.out_dir), "--run-id", "cli_run", "--quiet",
-            ],
-            capture_output=True, text=True, check=False,
+                *args,
+            ], capture_output=True, encoding="utf-8", check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return json.loads(state_path.read_text(encoding="utf-8"))
+
+        state = run_cli(
+            "--max-ticks", "2", "--cognition", "--reflect-threshold", "12", "--minutes-per-tick", "20",
+            "--retrieval-k", "4", "--no-planning", "--out", str(self.out_dir), "--run-id", "cli_run",
         )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
         cfg = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
         self.assertTrue(cfg["cognition"])
         self.assertEqual(cfg["reflect_threshold"], 12.0)
         self.assertEqual(cfg["minutes_per_tick"], 20)
         self.assertEqual(cfg["retrieval_k"], 4)
         self.assertFalse(cfg["plan_enabled"])
-        state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
-        self.assertIn("cognition", state)
+        saved = state["cognition"]
+        self.assertTrue(saved["agents"])
+
+        for flags in ((), ("--cognition",)):
+            with self.subTest(resume_flags=flags):
+                resumed = run_cli("--resume", str(run_dir), "--max-ticks", "0", *flags)
+                self.assertEqual(resumed["cognition"], saved)
+
+        resumed = run_cli("--resume", str(state_path), "--max-ticks", "0", "--retrieval-k", "5", "--planning")
+        self.assertEqual(resumed["cognition"]["agents"], saved["agents"])
+        self.assertEqual(resumed["cognition"]["config"], {
+            **saved["config"], "retrieval_k": 5, "plan_enabled": True,
+        })
+
+        del state["cognition"]
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertNotIn("cognition", run_cli("--resume", str(state_path), "--max-ticks", "0"))
+        legacy = run_cli("--resume", str(state_path), "--max-ticks", "0", "--cognition")
+        self.assertEqual(legacy["cognition"]["agents"], {})
+        self.assertEqual(legacy["cognition"]["config"]["reflect_threshold"], 50.0)
 
 
 if __name__ == "__main__":
