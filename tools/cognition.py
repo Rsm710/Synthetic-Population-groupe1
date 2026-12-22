@@ -35,6 +35,26 @@ LLMCaller = Callable[[dict, str, str, int, int], str]
 VALID_MEMORY_KINDS = ("observation", "conversation", "refusal", "reflection", "plan")
 VALID_PLAN_STATUSES = ("planned", "active", "completed", "adjusted", "skipped")
 ACCUMULATED_KINDS = ("observation", "conversation", "refusal")
+OCEAN_TRAITS = ("O", "C", "E", "A", "N")
+_OCEAN_NEUTRAL = 3.0
+_OCEAN_LABELS_FR = {
+    "O": "Ouverture",
+    "C": "Conscienciosité",
+    "E": "Extraversion",
+    "A": "Agréabilité",
+    "N": "Névrosisme",
+}
+_OCEAN_LEVEL_TO_SCORE = {
+    "faible": 2.0,
+    "bas": 2.0,
+    "low": 2.0,
+    "moyen": 3.0,
+    "medium": 3.0,
+    "modere": 3.0,
+    "eleve": 4.2,
+    "haut": 4.2,
+    "high": 4.2,
+}
 
 _STOPWORDS = frozenset({
     # French
@@ -89,6 +109,92 @@ def _agent_label(agent: dict | None, aid: int | None = None) -> str:
         if full:
             return full
     return f"agent #{aid}" if aid is not None else "quelqu'un"
+
+
+def _fold_ascii_lower(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", text or "")
+    stripped = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    return stripped.strip().lower()
+
+
+def _parse_ocean_score(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return _clamp(parsed, 1.0, 5.0)
+
+
+def _extract_ocean_scores(agent: dict | None) -> tuple[dict[str, float], bool]:
+    """Extract normalized [1, 5] Big Five scores from an agent record.
+
+    Handles nested ``ocean["scores"]``, flat ``ocean`` dicts, and categorical
+    ``attributes["OCEAN_*"]`` fallbacks. Missing or malformed entries default
+    safely to neutral ``3.0`` without raising.
+    """
+    scores = {trait: _OCEAN_NEUTRAL for trait in OCEAN_TRAITS}
+    if not isinstance(agent, dict):
+        return scores, False
+
+    raw_ocean = agent.get("ocean")
+    score_map: dict | None = None
+    if isinstance(raw_ocean, dict):
+        nested = raw_ocean.get("scores")
+        score_map = nested if isinstance(nested, dict) else raw_ocean
+
+    attrs = agent.get("attributes")
+    attr_map = attrs if isinstance(attrs, dict) else {}
+
+    has_ocean = False
+    for trait in OCEAN_TRAITS:
+        parsed = _parse_ocean_score(score_map.get(trait)) if isinstance(score_map, dict) else None
+        if parsed is not None:
+            scores[trait] = parsed
+            has_ocean = True
+            continue
+        raw_level = attr_map.get(f"OCEAN_{trait}")
+        if isinstance(raw_level, str) and raw_level.strip():
+            mapped = _OCEAN_LEVEL_TO_SCORE.get(_fold_ascii_lower(raw_level))
+            if mapped is not None:
+                scores[trait] = mapped
+                has_ocean = True
+    return scores, has_ocean
+
+
+def extract_ocean_scores(agent: dict | None) -> dict[str, float]:
+    """Return a full O/C/E/A/N float mapping in [1.0, 5.0], defaulting to 3.0."""
+    scores, _ = _extract_ocean_scores(agent)
+    return scores
+
+
+def _ocean_level_label(agent: dict | None, trait: str, score: float) -> str:
+    if isinstance(agent, dict):
+        attrs = agent.get("attributes")
+        if isinstance(attrs, dict):
+            raw_level = attrs.get(f"OCEAN_{trait}")
+            if isinstance(raw_level, str) and raw_level.strip():
+                return raw_level.strip()
+    if score >= 3.6:
+        return "élevé"
+    if score <= 2.4:
+        return "faible"
+    return "moyen"
+
+
+def _format_ocean_summary(agent: dict | None) -> str:
+    """Format a compact one-line Big Five summary for LLM prompts, or '' if absent."""
+    scores, has_ocean = _extract_ocean_scores(agent)
+    if not has_ocean:
+        return ""
+    parts = [
+        f"{trait}={scores[trait]:.1f}/5 ({_ocean_level_label(agent, trait, scores[trait])}, {_OCEAN_LABELS_FR[trait]})"
+        for trait in OCEAN_TRAITS
+    ]
+    return "Personnalité Big Five (OCEAN) : " + ", ".join(parts) + "."
 
 
 def _normalize_factors(values: list[float]) -> list[float]:
@@ -578,6 +684,7 @@ class CognitionEngine:
             walked_out=walked_out,
             affinity_delta=affinity_delta,
             opinion_shift=opinion_shift,
+            agent=agent,
         )
         if self.llm_caller is None:
             return heuristic, "heuristic"
@@ -587,7 +694,12 @@ class CognitionEngine:
             "(1 = routine banale, 10 = événement marquant ou rupture). "
             "Réponds uniquement par un nombre entier entre 1 et 10."
         )
-        user_prompt = f"Souvenir de {_agent_label(agent)} ({kind}) : {content}\nImportance (1-10) :"
+        ocean_summary = _format_ocean_summary(agent)
+        ocean_block = f"\n{ocean_summary}" if ocean_summary else ""
+        user_prompt = (
+            f"Souvenir de {_agent_label(agent)} ({kind}) : {content}"
+            f"{ocean_block}\nImportance (1-10) :"
+        )
         raw = self._call_llm("importance", agent, sys_prompt, user_prompt, tick, salt, 16, errors)
         if raw is None:
             return heuristic, "heuristic"
@@ -604,6 +716,7 @@ class CognitionEngine:
         walked_out: bool = False,
         affinity_delta: float = 0.0,
         opinion_shift: float = 0.0,
+        agent: dict | None = None,
     ) -> float:
         base = {
             "observation": 3.0,
@@ -616,6 +729,28 @@ class CognitionEngine:
             base += 3.0
         base += min(2.0, abs(affinity_delta) * 25.0)
         base += min(1.5, abs(opinion_shift) * 10.0)
+
+        scores = extract_ocean_scores(agent)
+        o_dev = scores["O"] - _OCEAN_NEUTRAL
+        c_dev = scores["C"] - _OCEAN_NEUTRAL
+        e_dev = scores["E"] - _OCEAN_NEUTRAL
+        a_dev = scores["A"] - _OCEAN_NEUTRAL
+        n_dev = scores["N"] - _OCEAN_NEUTRAL
+
+        is_negative = walked_out or kind == "refusal" or affinity_delta < 0.0
+        if is_negative:
+            base += n_dev * 0.6
+        if walked_out:
+            base += n_dev * 0.3
+        if kind == "refusal" or walked_out or affinity_delta < -0.01:
+            base += a_dev * 0.4
+        if kind == "conversation":
+            base += e_dev * 0.25
+        if kind == "reflection" or abs(opinion_shift) > 0.01:
+            base += o_dev * 0.35
+        if kind == "plan":
+            base += c_dev * 0.35
+
         return _clamp(round(base, 1), 1.0, 10.0)
 
     def add_memory(
@@ -793,7 +928,9 @@ class CognitionEngine:
             "Tu aides un personnage à réfléchir sur ses expériences récentes. "
             f"Propose au plus {limit} questions de fond concises, une par ligne, sans préambule."
         )
-        user_prompt = "Souvenirs récents :\n" + "\n".join(lines) + "\nQuestions :"
+        ocean_summary = _format_ocean_summary(agent)
+        ocean_block = f"{ocean_summary}\n" if ocean_summary else ""
+        user_prompt = f"{ocean_block}Souvenirs récents :\n" + "\n".join(lines) + "\nQuestions :"
         raw = self._call_llm("reflection_questions", agent, sys_prompt, user_prompt, tick, 100, 120, errors)
         if raw is None:
             return fallback
@@ -844,7 +981,9 @@ class CognitionEngine:
             "Tu es ce personnage. Formule une réflexion concise (1 à 2 phrases) à la première personne "
             "qui synthétise ces souvenirs, en citant leurs identifiants entre crochets (ex: [m2, m5])."
         )
-        user_prompt = f"Question : {question}\nSouvenirs :\n{evidence_block}\nRéflexion :"
+        ocean_summary = _format_ocean_summary(agent)
+        ocean_block = f"{ocean_summary}\n" if ocean_summary else ""
+        user_prompt = f"{ocean_block}Question : {question}\nSouvenirs :\n{evidence_block}\nRéflexion :"
         raw = self._call_llm("reflection", agent, sys_prompt, user_prompt, tick, salt, 140, errors)
         if raw is None:
             return fallback
@@ -932,6 +1071,8 @@ class CognitionEngine:
         if self.llm_caller is None:
             return fallback
 
+        ocean_summary = _format_ocean_summary(agent)
+        ocean_block = f"\n{ocean_summary}" if ocean_summary else ""
         refl_block = ("\nRéflexions récentes : " + " | ".join(reflections)) if reflections else ""
         sys_prompt = (
             "Tu établis le planning journalier réaliste d'un habitant. "
@@ -940,7 +1081,7 @@ class CognitionEngine:
         )
         user_prompt = (
             f"Jour {day + 1}. Profil : {_truncate_text(str(agent.get('persona') or ''), 320)}"
-            f"{refl_block}\nPlanning :"
+            f"{ocean_block}{refl_block}\nPlanning :"
         )
         raw = self._call_llm("daily_plan", agent, sys_prompt, user_prompt, tick, 400 + day, 320, errors)
         if raw is None:
@@ -953,30 +1094,108 @@ class CognitionEngine:
 
     @staticmethod
     def _heuristic_daily_plan(agent: dict, day: int, rng: random.Random, reflections: list[str]) -> DailyPlan:
-        attrs = agent.get("attributes") or {}
-        ocean = agent.get("ocean") or {}
+        attrs = agent.get("attributes") if isinstance(agent.get("attributes"), dict) else {}
         age_val = str(attrs.get("A9") or "")
-        scores = ocean.get("scores", ocean) if isinstance(ocean, dict) else {}
-        extraversion = float(scores.get("E", 3.0)) if isinstance(scores, dict) else 3.0
-        jitter = rng.randint(-15, 15)
+        scores = extract_ocean_scores(agent)
+        openness = scores["O"]
+        conscientiousness = scores["C"]
+        extraversion = scores["E"]
+        agreeableness = scores["A"]
+        neuroticism = scores["N"]
+
+        # C (conscientiousness) controls schedule jitter & structure:
+        # C=5.0 -> 0 min jitter, C=3.0 -> +/-15 min, C=1.0 -> +/-30 min.
+        jitter_bound = max(0, round((5.0 - conscientiousness) * 7.5))
+        jitter = rng.randint(-jitter_bound, jitter_bound)
 
         if age_val == "v2" or attrs.get("classe_age") == "60 ans et plus":
             morning_activity = "courses au marché et lecture"
             morning_loc = "place du marché"
-            morning_steps = ["Faire les courses", "Lire au calme"]
+            if conscientiousness >= 3.8:
+                morning_steps = ["Suivre la liste de courses", "Lire au calme à heure fixe"]
+            elif conscientiousness <= 2.4:
+                morning_steps = ["Flâner sur le marché selon l'envie", "Feuilleter un journal au gré du temps"]
+            else:
+                morning_steps = ["Faire les courses", "Lire au calme"]
         else:
             morning_activity = "travail ou démarches personnelles"
             morning_loc = "bureau"
-            morning_steps = ["Lister les tâches du jour", "Traiter la priorité du matin"]
+            if conscientiousness >= 3.8:
+                morning_steps = ["Vérifier le planning du jour", "Traiter chaque priorité dans l'ordre"]
+            elif conscientiousness <= 2.4:
+                morning_steps = ["Commencer par ce qui attire l'attention", "Adapter les tâches au fil de la matinée"]
+            else:
+                morning_steps = ["Lister les tâches du jour", "Traiter la priorité du matin"]
 
+        # E (extraversion) selects social café vs quiet park; O (openness) adds day-to-day variety.
         if extraversion >= 3.5:
-            afternoon_activity = "retrouver des voisins au café"
             afternoon_loc = "café du quartier"
-            afternoon_steps = ["Prendre des nouvelles des voisins", "Discuter de la vie du quartier"]
+            if openness >= 3.8:
+                social_variants = (
+                    (
+                        "débat d'idées avec des voisins au café",
+                        ["Lancer une discussion sur un sujet nouveau", "Échanger des points de vue variés"],
+                    ),
+                    (
+                        "rencontre associative et échanges au café",
+                        ["Découvrir un projet local avec des voisins", "Noter des idées à explorer"],
+                    ),
+                    (
+                        "discussion culturelle avec des voisins au café",
+                        ["Partager une lecture ou découverte récente", "Écouter les recommandations du quartier"],
+                    ),
+                )
+                afternoon_activity, afternoon_steps = social_variants[day % len(social_variants)]
+            elif openness <= 2.4:
+                afternoon_activity = "retrouver ses habitués au café"
+                afternoon_steps = ["S'installer à sa table habituelle", "Parler des nouvelles familières du quartier"]
+            else:
+                afternoon_activity = "retrouver des voisins au café"
+                afternoon_steps = ["Prendre des nouvelles des voisins", "Discuter de la vie du quartier"]
         else:
-            afternoon_activity = "marche calme et lectures personnelles"
             afternoon_loc = "parc"
-            afternoon_steps = ["Marcher dans le parc", "Lire sur un banc"]
+            if openness >= 3.8:
+                quiet_variants = (
+                    (
+                        "promenade exploratoire et carnet d'idées",
+                        ["Emprunter un nouvel itinéraire dans le parc", "Noter des observations originales"],
+                    ),
+                    (
+                        "lecture d'essai et réflexion au parc",
+                        ["Découvrir un nouveau chapitre sur un banc", "Relier ces idées à son quotidien"],
+                    ),
+                    (
+                        "marche créative et croquis au parc",
+                        ["Observer les détails du parc", "Esquisser ou écrire quelques impressions"],
+                    ),
+                )
+                afternoon_activity, afternoon_steps = quiet_variants[day % len(quiet_variants)]
+            elif openness <= 2.4:
+                afternoon_activity = "promenade habituelle sur le même parcours"
+                afternoon_steps = ["Suivre son circuit familier", "Se reposer sur un banc calme"]
+            else:
+                afternoon_activity = "marche calme et lectures personnelles"
+                afternoon_steps = ["Marcher dans le parc", "Lire sur un banc"]
+
+        if openness >= 3.8:
+            evening_variants = (
+                ("dîner et découverte culturelle", ["Préparer le dîner", "Regarder un documentaire ou essai nouveau"]),
+                ("dîner et lecture exploratoire", ["Préparer le dîner", "Explorer un livre sur un thème inédit"]),
+                ("dîner et activité créative", ["Préparer le dîner", "Consacrer la soirée à un projet personnel"]),
+            )
+            evening_activity, evening_steps = evening_variants[day % len(evening_variants)]
+        elif openness <= 2.4:
+            evening_activity = "dîner habituel et soirée calme"
+            evening_steps = ["Préparer un repas familier", "Suivre sa routine habituelle du soir"]
+        else:
+            evening_activity = "dîner et détente"
+            evening_steps = ["Préparer le dîner", "Se détendre après le repas"]
+
+        evening_steps = list(evening_steps)
+        if neuroticism >= 3.8:
+            evening_steps.append("Prendre un temps calme pour relâcher la pression")
+        elif agreeableness >= 3.8:
+            evening_steps.append("Prendre des nouvelles d'un proche")
 
         items = [
             PlanItem(480 + jitter, 60, "petit-déjeuner et préparation", "domicile",
@@ -992,8 +1211,7 @@ class CognitionEngine:
                 detail=_truncate_text(" | ".join(reflections), 140),
                 steps=["Relire les réflexions", "Choisir une action à essayer demain"],
             ))
-        items.append(PlanItem(1140, 120, "dîner et détente", "domicile",
-                              steps=["Préparer le dîner", "Se détendre après le repas"]))
+        items.append(PlanItem(1140, 120, evening_activity, "domicile", steps=evening_steps))
         return DailyPlan(day=day, items=items, source="heuristic")
 
     def current_activity(self, agent_id: int, tick: int) -> PlanItem | None:
@@ -1032,6 +1250,7 @@ class CognitionEngine:
         topic_id: str | None = None,
         walked_out: bool = False,
         affinity_delta: float = 0.0,
+        is_refusal: bool = False,
         errors: list[dict],
     ) -> dict | None:
         aid = int(agent["id"])
@@ -1042,6 +1261,7 @@ class CognitionEngine:
             agent, active, event_summary, tick,
             actors=actors, topic_id=topic_id,
             walked_out=walked_out, affinity_delta=affinity_delta,
+            is_refusal=is_refusal,
             errors=errors,
         )
         if decision is None or decision[0] != "ADJUST":
@@ -1082,9 +1302,15 @@ class CognitionEngine:
         topic_id: str | None,
         walked_out: bool,
         affinity_delta: float,
+        is_refusal: bool = False,
         errors: list[dict],
     ) -> tuple[str, str, str] | None:
-        fallback = self._heuristic_reaction(walked_out=walked_out, affinity_delta=affinity_delta)
+        fallback = self._heuristic_reaction(
+            walked_out=walked_out,
+            affinity_delta=affinity_delta,
+            agent=agent,
+            is_refusal=is_refusal,
+        )
         if self.llm_caller is None:
             return fallback
 
@@ -1096,7 +1322,10 @@ class CognitionEngine:
             "Tu décides si le personnage maintient ou adapte son activité actuelle suite à un événement. "
             "Réponds exactement par `CONTINUE` ou `ADJUST | nouvelle activité | raison courte`."
         )
+        ocean_summary = _format_ocean_summary(agent)
+        ocean_block = f"{ocean_summary}\n" if ocean_summary else ""
         user_prompt = (
+            f"{ocean_block}"
             f"Activité en cours : {active.activity} ({active.location})\n"
             f"Événement : {event_summary}\n"
             f"Souvenirs liés :\n{mem_lines}\nDécision :"
@@ -1111,11 +1340,60 @@ class CognitionEngine:
         return parsed
 
     @staticmethod
-    def _heuristic_reaction(*, walked_out: bool, affinity_delta: float) -> tuple[str, str, str]:
-        if walked_out or affinity_delta <= -0.03:
+    def _heuristic_reaction(
+        *,
+        walked_out: bool,
+        affinity_delta: float,
+        agent: dict | None = None,
+        is_refusal: bool = False,
+    ) -> tuple[str, str, str]:
+        scores = extract_ocean_scores(agent)
+        o_dev = scores["O"] - _OCEAN_NEUTRAL
+        c_dev = scores["C"] - _OCEAN_NEUTRAL
+        e_dev = scores["E"] - _OCEAN_NEUTRAL
+        a_dev = scores["A"] - _OCEAN_NEUTRAL
+        n_dev = scores["N"] - _OCEAN_NEUTRAL
+
+        # Negative / conflict / refusal pressure vs C-driven schedule resistance,
+        # lowered by N (emotional reactivity) and A (interpersonal conflict sensitivity).
+        neg_pressure = (
+            (0.045 if walked_out else 0.0)
+            + max(0.0, -affinity_delta)
+            + (0.015 if is_refusal else 0.0)
+        )
+        neg_threshold = max(0.01, 0.03 + c_dev * 0.012 - n_dev * 0.010 - a_dev * 0.006)
+        if neg_pressure > 0.0 and neg_pressure >= neg_threshold:
+            if scores["N"] >= 3.8:
+                return (
+                    "ADJUST",
+                    "faire une pause au calme pour décompresser",
+                    "forte tension ressentie après un échange difficile",
+                )
+            if scores["A"] >= 3.8:
+                return (
+                    "ADJUST",
+                    "prendre du recul pour apaiser la relation",
+                    "souhait d'éviter l'escalade après un échange tendu",
+                )
+            if scores["A"] <= 2.4:
+                return (
+                    "ADJUST",
+                    "passer à une autre activité seul",
+                    "peu enclin aux compromis après ce frottement",
+                )
             return ("ADJUST", "prendre l'air seul et réfléchir", "besoin de recul après un échange tendu")
-        if affinity_delta >= 0.05:
+
+        # Positive interaction: high E/O readily extend conversation, high C resists deviating.
+        pos_threshold = max(0.02, 0.05 + c_dev * 0.012 - e_dev * 0.008 - o_dev * 0.006)
+        if affinity_delta >= pos_threshold:
+            if scores["O"] >= 3.8:
+                return (
+                    "ADJUST",
+                    "prolonger la discussion et explorer de nouvelles pistes",
+                    "échange stimulant et ouvert",
+                )
             return ("ADJUST", "prolonger la discussion au calme", "échange particulièrement constructif")
+
         return ("CONTINUE", "", "")
 
     # ----- prompt context & event integration
@@ -1327,6 +1605,7 @@ class CognitionEngine:
                     actors=other_ids,
                     walked_out=was_rejected,
                     affinity_delta=affinity_delta,
+                    is_refusal=True,
                     errors=errors,
                 )
                 if adj is not None:
