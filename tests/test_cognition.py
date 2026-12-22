@@ -18,7 +18,18 @@ import cognition  # noqa: E402
 import social_sim  # noqa: E402
 
 
-def _make_agent(aid: int, prenom: str, nom: str, *, age_val: str = "v1", extraversion: float = 3.0) -> dict:
+def _make_agent(
+    aid: int,
+    prenom: str,
+    nom: str,
+    *,
+    age_val: str = "v1",
+    openness: float = 3.0,
+    conscientiousness: float = 3.0,
+    extraversion: float = 3.0,
+    agreeableness: float = 3.0,
+    neuroticism: float = 3.0,
+) -> dict:
     return {
         "id": aid,
         "prenom": prenom,
@@ -28,7 +39,13 @@ def _make_agent(aid: int, prenom: str, nom: str, *, age_val: str = "v1", extrave
         "copy_index": 1,
         "copies": 1,
         "attributes": {"A9": age_val},
-        "ocean": {"O": 3.0, "C": 3.0, "E": extraversion, "A": 3.0, "N": 3.0},
+        "ocean": {
+            "O": openness,
+            "C": conscientiousness,
+            "E": extraversion,
+            "A": agreeableness,
+            "N": neuroticism,
+        },
         "persona": f"Tu es {prenom} {nom}. Tu habites dans le quartier.",
     }
 
@@ -278,6 +295,238 @@ class CognitionCoreTest(unittest.TestCase):
         self.assertIn("daily_plan", stages)
         self.assertIn("reflection_questions", stages)
 
+    def test_ocean_extraction_handles_nested_flat_attributes_and_malformed_values(self):
+        mix_agents = social_sim.load_agents(ROOT / "agents_mix" / "agents.jsonl")
+        first = mix_agents[0]
+        self.assertIn("ocean", first)
+        extracted = cognition.extract_ocean_scores(first)
+        self.assertEqual(extracted, first["ocean"]["scores"])
+
+        flat = {"id": 2, "ocean": {"O": 4.4, "C": 2.1, "E": 3.7, "A": 4.9, "N": 1.6}}
+        self.assertEqual(
+            cognition.extract_ocean_scores(flat),
+            {"O": 4.4, "C": 2.1, "E": 3.7, "A": 4.9, "N": 1.6},
+        )
+
+        attrs_only = {
+            "id": 3,
+            "attributes": {
+                "OCEAN_O": "élevé",
+                "OCEAN_C": "faible",
+                "OCEAN_E": "moyen",
+                "OCEAN_A": "élevé",
+                "OCEAN_N": "faible",
+            },
+        }
+        self.assertEqual(
+            cognition.extract_ocean_scores(attrs_only),
+            {"O": 4.2, "C": 2.0, "E": 3.0, "A": 4.2, "N": 2.0},
+        )
+        self.assertIn("Personnalité Big Five (OCEAN)", cognition._format_ocean_summary(attrs_only))
+
+        neutral = {"O": 3.0, "C": 3.0, "E": 3.0, "A": 3.0, "N": 3.0}
+        malformed_cases = [
+            None,
+            {"id": 4},
+            {"id": 5, "ocean": None},
+            {"id": 6, "ocean": "invalid"},
+            {"id": 7, "ocean": {"scores": None}},
+            {
+                "id": 8,
+                "ocean": {
+                    "scores": {
+                        "O": None,
+                        "C": "not-a-number",
+                        "E": float("nan"),
+                        "A": float("inf"),
+                        "N": True,
+                    }
+                },
+            },
+        ]
+        for case in malformed_cases:
+            with self.subTest(case=case):
+                self.assertEqual(cognition.extract_ocean_scores(case), neutral)
+                self.assertEqual(cognition._format_ocean_summary(case), "")
+
+    def test_llm_prompts_include_all_five_ocean_traits_without_truncation(self):
+        mix_agents = social_sim.load_agents(ROOT / "agents_mix" / "agents.jsonl")
+        agent = mix_agents[0]
+        # Verify real mix persona puts Big Five past the 320-char truncation point.
+        self.assertGreater(len(agent["persona"]), 900)
+        scores = agent["ocean"]["scores"]
+
+        captured: dict[str, list[str]] = {}
+
+        def recording_llm(ag: dict, sys_prompt: str, user_prompt: str, seed: int, max_tokens: int) -> str:
+            if "échelle entière de 1 à 10" in sys_prompt:
+                captured.setdefault("importance", []).append(user_prompt)
+                return "7"
+            if "questions de fond" in sys_prompt:
+                captured.setdefault("reflection_questions", []).append(user_prompt)
+                return "1. Que retenir de ces échanges ?"
+            if "réflexion concise" in sys_prompt:
+                captured.setdefault("reflection", []).append(user_prompt)
+                return "Je reste attentif à mes voisins [m1]."
+            if "planning journalier" in sys_prompt:
+                captured.setdefault("daily_plan", []).append(user_prompt)
+                return (
+                    "08:00 | 60 | domicile | petit-déjeuner | calme | préparer ; manger\n"
+                    "09:30 | 180 | bureau | travail | dossiers | ouvrir ; traiter\n"
+                    "14:30 | 150 | café | rencontre | voisins | arriver ; discuter"
+                )
+            if "décides si le personnage" in sys_prompt:
+                captured.setdefault("react", []).append(user_prompt)
+                return "CONTINUE"
+            return "CONTINUE"
+
+        cfg = cognition.CognitionConfig(reflect_threshold=10.0, minutes_per_tick=60, plan_enabled=True)
+        engine = cognition.CognitionEngine(cfg, llm_caller=recording_llm, seed=3)
+        errors: list[dict] = []
+
+        engine.score_importance(agent, "Discussion animée au marché.", "conversation", 1, errors)
+        engine.add_memory(agent["id"], 1, "conversation", "Échange 1", 6.0, actors=[2])
+        engine.add_memory(agent["id"], 2, "conversation", "Échange 2", 6.0, actors=[2])
+        engine.add_memory(agent["id"], 3, "conversation", "Échange 3", 6.0, actors=[2])
+        engine.maybe_reflect(agent, 3, errors)
+        engine.ensure_daily_plan(agent, 10, random.Random(0), errors)
+        engine.react_to_event(agent, "Échange tendu", 10, actors=[2], walked_out=True, errors=errors)
+        self.assertEqual(errors, [])
+
+        expected_stages = ("importance", "reflection_questions", "reflection", "daily_plan", "react")
+        for stage in expected_stages:
+            with self.subTest(stage=stage):
+                self.assertIn(stage, captured)
+                prompt = captured[stage][0]
+                for trait in ("O", "C", "E", "A", "N"):
+                    self.assertIn(f"{trait}={scores[trait]:.1f}/5", prompt)
+
+        # Agent without OCEAN data must omit the Big Five summary cleanly.
+        base_agent = social_sim.load_agents(ROOT / "agents" / "agents.jsonl")[0]
+        self.assertNotIn("ocean", base_agent)
+        base_prompts: list[str] = []
+
+        def base_llm(ag: dict, sys_prompt: str, user_prompt: str, seed: int, max_tokens: int) -> str:
+            base_prompts.append(user_prompt)
+            return "5"
+
+        base_engine = cognition.CognitionEngine(cfg, llm_caller=base_llm, seed=3)
+        base_engine.score_importance(base_agent, "Routine simple.", "observation", 1, errors)
+        self.assertEqual(len(base_prompts), 1)
+        self.assertNotIn("Big Five", base_prompts[0])
+
+    def test_heuristic_cognition_uses_all_five_ocean_dimensions_deterministically(self):
+        engine = cognition.CognitionEngine(cognition.CognitionConfig(minutes_per_tick=60), seed=5)
+
+        # O (Openness): high-O varies activities across days; low-O repeats routine.
+        high_o = _make_agent(1, "Alice", "O", openness=4.8, extraversion=4.2)
+        low_o = _make_agent(2, "Bob", "O", openness=1.5, extraversion=4.2)
+        high_o_days = [
+            engine._heuristic_daily_plan(high_o, day, random.Random(10), []).items[3].activity
+            for day in range(3)
+        ]
+        low_o_days = [
+            engine._heuristic_daily_plan(low_o, day, random.Random(10), []).items[3].activity
+            for day in range(3)
+        ]
+        self.assertEqual(len(set(high_o_days)), 3)
+        self.assertEqual(len(set(low_o_days)), 1)
+        self.assertEqual(
+            high_o_days,
+            [engine._heuristic_daily_plan(high_o, day, random.Random(10), []).items[3].activity for day in range(3)],
+        )
+
+        # C (Conscientiousness): tighter schedule jitter and stronger resistance to plan disruption.
+        high_c = _make_agent(3, "Clara", "C", conscientiousness=5.0)
+        low_c = _make_agent(4, "David", "C", conscientiousness=1.2)
+        high_c_offsets = {
+            abs(engine._heuristic_daily_plan(high_c, 0, random.Random(s), []).items[0].start_minute - 480)
+            for s in range(15)
+        }
+        low_c_offsets = {
+            abs(engine._heuristic_daily_plan(low_c, 0, random.Random(s), []).items[0].start_minute - 480)
+            for s in range(15)
+        }
+        self.assertEqual(high_c_offsets, {0})
+        self.assertGreater(max(low_c_offsets), 15)
+        self.assertEqual(
+            engine._heuristic_reaction(walked_out=False, affinity_delta=-0.035, agent=high_c)[0],
+            "CONTINUE",
+        )
+        self.assertEqual(
+            engine._heuristic_reaction(walked_out=False, affinity_delta=-0.035, agent=low_c)[0],
+            "ADJUST",
+        )
+
+        # E (Extraversion): social vs quiet afternoon and social conversation importance.
+        high_e = _make_agent(5, "Emma", "E", extraversion=4.7)
+        low_e = _make_agent(6, "Félix", "E", extraversion=1.5)
+        self.assertEqual(
+            engine._heuristic_daily_plan(high_e, 0, random.Random(1), []).items[3].location,
+            "café du quartier",
+        )
+        self.assertEqual(
+            engine._heuristic_daily_plan(low_e, 0, random.Random(1), []).items[3].location,
+            "parc",
+        )
+        self.assertGreater(
+            engine._heuristic_importance("conversation", agent=high_e),
+            engine._heuristic_importance("conversation", agent=low_e),
+        )
+
+        # A (Agreeableness): refusal importance and conflict reaction differentiation.
+        high_a = _make_agent(7, "Gaëlle", "A", agreeableness=4.8)
+        low_a = _make_agent(8, "Henri", "A", agreeableness=1.5, conscientiousness=4.2)
+        self.assertGreater(
+            engine._heuristic_importance("refusal", affinity_delta=-0.02, agent=high_a),
+            engine._heuristic_importance("refusal", affinity_delta=-0.02, agent=low_a),
+        )
+        high_a_react = engine._heuristic_reaction(
+            walked_out=False, affinity_delta=-0.02, agent=high_a, is_refusal=True,
+        )
+        low_a_react = engine._heuristic_reaction(
+            walked_out=False, affinity_delta=-0.02, agent=low_a, is_refusal=True,
+        )
+        self.assertEqual(high_a_react[0], "ADJUST")
+        self.assertIn("apaiser", high_a_react[1])
+        self.assertEqual(low_a_react[0], "CONTINUE")
+
+        # N (Neuroticism): stronger negative event weighting and quicker stress reaction.
+        high_n = _make_agent(9, "Inès", "N", neuroticism=4.8)
+        low_n = _make_agent(10, "Jules", "N", neuroticism=1.4)
+        self.assertGreater(
+            engine._heuristic_importance("conversation", walked_out=True, affinity_delta=-0.04, agent=high_n),
+            engine._heuristic_importance("conversation", walked_out=True, affinity_delta=-0.04, agent=low_n),
+        )
+        high_n_react = engine._heuristic_reaction(walked_out=False, affinity_delta=-0.02, agent=high_n)
+        low_n_react = engine._heuristic_reaction(walked_out=False, affinity_delta=-0.02, agent=low_n)
+        self.assertEqual(high_n_react[0], "ADJUST")
+        self.assertIn("décompresser", high_n_react[1])
+        self.assertEqual(low_n_react[0], "CONTINUE")
+
+        # Missing/malformed ocean degrades to exact neutral (3.0) behavior without raising.
+        neutral_agent = _make_agent(11, "Kévin", "Neutral")
+        broken_agent = {
+            "id": 12,
+            "prenom": "Kévin",
+            "nom": "Broken",
+            "attributes": {"A9": "v1"},
+            "ocean": {"scores": {"O": None, "C": "bad", "E": float("nan")}},
+            "persona": "Test",
+        }
+        self.assertEqual(
+            engine._heuristic_daily_plan(neutral_agent, 0, random.Random(9), []),
+            engine._heuristic_daily_plan(broken_agent, 0, random.Random(9), []),
+        )
+        self.assertEqual(
+            engine._heuristic_importance("conversation", walked_out=True, affinity_delta=-0.03, agent=neutral_agent),
+            engine._heuristic_importance("conversation", walked_out=True, affinity_delta=-0.03, agent=broken_agent),
+        )
+        self.assertEqual(
+            engine._heuristic_reaction(walked_out=True, affinity_delta=-0.03, agent=neutral_agent),
+            engine._heuristic_reaction(walked_out=True, affinity_delta=-0.03, agent=broken_agent),
+        )
+
 
 class SocialSimCognitionIntegrationTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -485,6 +734,8 @@ class SocialSimCognitionIntegrationTest(unittest.TestCase):
         )
         cfg = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
         self.assertTrue(cfg["cognition"])
+        self.assertEqual(cfg["dataset"], "mix")
+        self.assertEqual(cfg["agents_path"], "agents_mix/agents.jsonl")
         self.assertEqual(cfg["reflect_threshold"], 12.0)
         self.assertEqual(cfg["minutes_per_tick"], 20)
         self.assertEqual(cfg["retrieval_k"], 4)
@@ -509,6 +760,74 @@ class SocialSimCognitionIntegrationTest(unittest.TestCase):
         legacy = run_cli("--resume", str(state_path), "--max-ticks", "0", "--cognition")
         self.assertEqual(legacy["cognition"]["agents"], {})
         self.assertEqual(legacy["cognition"]["config"]["reflect_threshold"], 50.0)
+
+    def test_dataset_resolution_and_ocean_multi_agent_simulation_never_uses_base(self):
+        # Resolver precedence and fallback unit checks.
+        path_default, label_default, warn_default = social_sim.resolve_agents_source(
+            None, None, cognition=False,
+        )
+        self.assertEqual((path_default, label_default, warn_default), (social_sim.DATASETS["base"], "base", None))
+
+        path_cog, label_cog, warn_cog = social_sim.resolve_agents_source(
+            None, None, cognition=True,
+        )
+        self.assertEqual((path_cog, label_cog, warn_cog), (social_sim.DATASETS["mix"], "mix", None))
+
+        # Explicit --agents takes precedence over --dataset and --cognition.
+        custom = ROOT / "agents_ocean" / "agents.jsonl"
+        path_exp, label_exp, warn_exp = social_sim.resolve_agents_source(
+            custom, "base", cognition=True,
+        )
+        self.assertEqual((path_exp, label_exp, warn_exp), (custom, "ocean", None))
+
+        # Missing explicit --dataset fails fast instead of silently falling back to base.
+        missing_mix = self.out_dir / "missing_mix.jsonl"
+        with mock.patch.dict(social_sim.DATASETS, {"mix": missing_mix}):
+            with self.assertRaises(SystemExit):
+                social_sim.resolve_agents_source(None, "mix", cognition=True)
+            # Implicit --cognition falls back to base with a clear warning when mix is absent.
+            fb_path, fb_label, fb_warn = social_sim.resolve_agents_source(None, None, cognition=True)
+            self.assertEqual((fb_path, fb_label), (social_sim.DATASETS["base"], "base"))
+            self.assertIsNotNone(fb_warn)
+
+        # CLI multi-agent OCEAN simulation tests: must NEVER load 'base'.
+        for run_name, extra_flags, expected_dataset, expected_rel in (
+            ("ocean_default_cognition", ["--cognition"], "mix", "agents_mix/agents.jsonl"),
+            ("ocean_explicit_dataset", ["--cognition", "--dataset", "ocean"], "ocean", "agents_ocean/agents.jsonl"),
+        ):
+            with self.subTest(run_name=run_name):
+                run_dir = self.out_dir / run_name
+                proc = subprocess.run([
+                    sys.executable, str(ROOT / "tools" / "social_sim.py"),
+                    "--provider", "mock", "--limit", "6", "--max-ticks", "3",
+                    "--spark-rate", "1", "--refusal-rate", "0", "--tick-seconds", "0",
+                    "--seed", "42", "--out", str(self.out_dir), "--run-id", run_name,
+                    *extra_flags,
+                ], capture_output=True, encoding="utf-8", check=False)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(expected_dataset, proc.stdout)
+                cfg = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+                self.assertNotEqual(cfg["dataset"], "base")
+                self.assertEqual(cfg["dataset"], expected_dataset)
+                self.assertEqual(cfg["agents_path"], expected_rel)
+
+                loaded_agents = social_sim.load_agents(ROOT / expected_rel)
+                self.assertTrue(all(isinstance(a.get("ocean", {}).get("scores"), dict) for a in loaded_agents))
+                state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+                self.assertTrue(state["cognition"]["agents"])
+
+        # Non-cognition CLI without --dataset/--agents retains backward-compatible 'base'.
+        base_run = self.out_dir / "non_cognition_default"
+        proc_base = subprocess.run([
+            sys.executable, str(ROOT / "tools" / "social_sim.py"),
+            "--provider", "mock", "--limit", "4", "--max-ticks", "1",
+            "--spark-rate", "1", "--refusal-rate", "0", "--tick-seconds", "0",
+            "--quiet", "--out", str(self.out_dir), "--run-id", "non_cognition_default",
+        ], capture_output=True, encoding="utf-8", check=False)
+        self.assertEqual(proc_base.returncode, 0, proc_base.stderr)
+        cfg_base = json.loads((base_run / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg_base["dataset"], "base")
+        self.assertEqual(cfg_base["agents_path"], "agents/agents.jsonl")
 
 
 if __name__ == "__main__":
