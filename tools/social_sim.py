@@ -58,11 +58,81 @@ import chat_agent  # noqa: E402
 import cognition as cognition_mod  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_AGENTS = ROOT / "agents" / "agents.jsonl"
+DATASETS = {
+    "base": ROOT / "agents" / "agents.jsonl",
+    "ocean": ROOT / "agents_ocean" / "agents.jsonl",
+    "mix": ROOT / "agents_mix" / "agents.jsonl",
+}
+DEFAULT_AGENTS = DATASETS["base"]
 DEFAULT_TOPICS = Path(__file__).resolve().parent / "topics.fr.json"
 DEFAULT_OUT = ROOT / "social" / "runs"
 DEFAULT_AFFINITY = 0.5
 DEFAULT_OPINION = 0.5
+
+
+def _display_agents_path(path: Path | str | None) -> str | None:
+    if path is None:
+        return None
+    candidate = Path(path)
+    try:
+        return candidate.resolve().relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        return str(candidate)
+
+
+def resolve_agents_source(
+    agents_path: Path | None,
+    dataset: str | None,
+    *,
+    cognition: bool | None = None,
+    resume_data: dict | None = None,
+) -> tuple[Path, str, str | None]:
+    """Resolve the agents JSONL path, dataset label, and optional fallback warning.
+
+    Precedence:
+      1. Explicit ``--agents PATH`` (highest priority).
+      2. Explicit ``--dataset base|ocean|mix`` (fails fast if file is missing).
+      3. Implicit default: ``mix`` when cognition is enabled (or resumed with saved
+         cognition state) and ``agents_mix/agents.jsonl`` exists, else ``base``.
+    """
+    if agents_path is not None:
+        resolved = agents_path.resolve()
+        label = "custom"
+        for name, candidate in DATASETS.items():
+            if resolved == candidate.resolve():
+                label = name
+                break
+        return agents_path, label, None
+
+    if dataset is not None:
+        if dataset not in DATASETS:
+            raise SystemExit(f"Jeu d'agents inconnu : {dataset}")
+        path = DATASETS[dataset]
+        if not path.exists():
+            hint = (
+                "uv run python tools/build_ocean.py --download"
+                if dataset in ("ocean", "mix")
+                else "uv run python tools/build_agents.py constraint_cells.csv population.csv"
+            )
+            raise SystemExit(
+                f"Fichier absent pour --dataset {dataset} : {path}\nLance d'abord : {hint}"
+            )
+        return path, dataset, None
+
+    effective_cognition = bool(cognition) or (
+        cognition is None and isinstance((resume_data or {}).get("cognition"), dict)
+    )
+    if effective_cognition:
+        mix_path = DATASETS["mix"]
+        if mix_path.exists():
+            return mix_path, "mix", None
+        base_path = DATASETS["base"]
+        warning = (
+            f"Jeu 'mix' absent ({_display_agents_path(mix_path)}) : "
+            f"repli sur 'base' ({_display_agents_path(base_path)})."
+        )
+        return base_path, "base", warning
+    return DATASETS["base"], "base", None
 
 
 # --------------------------------------------------------------------- sujets
@@ -264,6 +334,8 @@ class Simulation:
         minutes_per_tick: int | None = None,
         retrieval_k: int | None = None,
         plan_enabled: bool | None = None,
+        dataset: str | None = None,
+        agents_path: Path | str | None = None,
         verbose: bool = True,
     ):
         if len(agents) < 2:
@@ -340,6 +412,8 @@ class Simulation:
             }.items() if value is not None
         })
         self.cognition_config = cognition_mod.CognitionConfig(**config_values)
+        self.dataset = dataset
+        self.agents_path = _display_agents_path(agents_path)
         self.verbose = verbose
 
         self.rng = random.Random(seed)
@@ -437,6 +511,8 @@ class Simulation:
             "minutes_per_tick": self.cognition_config.minutes_per_tick,
             "retrieval_k": self.cognition_config.retrieval_k,
             "plan_enabled": self.cognition_config.plan_enabled,
+            "dataset": self.dataset,
+            "agents_path": self.agents_path,
             "agent_models": {str(k): v for k, v in sorted(self.agent_models.items())},
             "n_agents": len(self.agents),
             "n_topics": len(self.topics),
@@ -1859,7 +1935,11 @@ def main() -> int:
     p = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--agents", type=Path, default=DEFAULT_AGENTS)
+    p.add_argument("--dataset", choices=sorted(DATASETS), default=None,
+                   help="jeu d'agents : base (marges), ocean (Big Five), "
+                        "mix (les deux ; défaut automatique avec --cognition)")
+    p.add_argument("--agents", type=Path, default=None,
+                   help="chemin explicite d'un agents.jsonl (prioritaire sur --dataset)")
     p.add_argument("--topics", type=Path, default=DEFAULT_TOPICS)
     p.add_argument("--out", type=Path, default=DEFAULT_OUT,
                    help="dossier de base des runs (défaut : social/runs)")
@@ -1954,7 +2034,6 @@ def main() -> int:
             print(f"  {t['id']:<28} {t['category']:<14} {t['text']}{flag}")
         return 0
 
-    all_agents = load_agents(args.agents)
     model = _default_model(args.provider, args.model)
     agent_models = _parse_agent_models(args.agent_model)
     agent_hosts = _parse_agent_hosts(args.agent_host)
@@ -1985,6 +2064,12 @@ def main() -> int:
         out_dir = resume_path.parent
         run_id = out_dir.name
 
+    agents_path, dataset_label, dataset_warning = resolve_agents_source(
+        args.agents, args.dataset, cognition=args.cognition, resume_data=resume_data)
+    if dataset_warning and not args.quiet:
+        print(dataset_warning, file=sys.stderr)
+    all_agents = load_agents(agents_path)
+
     group_kwargs = dict(
         group_min=args.group_min, group_max=args.group_max,
         group_affinity=args.group_affinity, group_radius=args.group_radius,
@@ -2000,6 +2085,8 @@ def main() -> int:
         minutes_per_tick=args.minutes_per_tick,
         retrieval_k=args.retrieval_k,
         plan_enabled=args.planning,
+        dataset=dataset_label,
+        agents_path=agents_path,
         resume=resume_data,
         resume_source=str(resume_path) if resume_path is not None else None)
 
@@ -2023,6 +2110,7 @@ def main() -> int:
             print(f"Conversation manuelle · {first['prenom']} {first['nom']} "
                   f"& {second['prenom']} {second['nom']} · seed {args.seed} · "
                   f"{args.provider}/{model}")
+            print(f"Jeu : {dataset_label} ({_display_agents_path(agents_path)})")
             if args.provider == "mock":
                 print("Mode mock : réponses factices déterministes. Pour un vrai "
                       "modèle : --provider ollama --model llama3.2:3b")
@@ -2067,8 +2155,8 @@ def main() -> int:
         agent_models=agent_models, verbose=not args.quiet, **group_kwargs)
     sim.hosts = agent_hosts
     if not args.quiet:
-        print(f"{len(agents)} agents · {len(topics)} sujets · seed {args.seed} · "
-              f"{args.provider}/{model}")
+        print(f"{len(agents)} agents ({dataset_label} : {_display_agents_path(agents_path)}) · "
+              f"{len(topics)} sujets · seed {args.seed} · {args.provider}/{model}")
         if resume_data is not None:
             print(f"Reprise : {resume_path} · tick {sim.tick} · "
                   f"{len(sim.groups)} groupe(s)")
